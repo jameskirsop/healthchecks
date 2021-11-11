@@ -252,3 +252,8 @@
 .ic-timer:before {
   content: "\e425";
 }
+
+.ic-connectwisemanage:before{
+  content: "\e91d";
+  color:rgb(0,107,208);
+}
