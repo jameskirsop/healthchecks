@@ -1,11 +1,11 @@
 import base64
-from datetime import datetime, timedelta as td
+from datetime import timedelta as td
 import email
 import json
 import os
 import re
 from secrets import token_urlsafe
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 from django.http.response import HttpResponseServerError
 
 from requests.api import head

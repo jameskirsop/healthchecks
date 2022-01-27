@@ -910,10 +910,10 @@ class ConnectWiseManage(HttpTransport):
 
     def notify(self,check, notification=None):
         if not settings.CONNECTWISEMANAGE_ENABLED:
-            return "ConnectWise Manage ticketing is not enabled"
+            raise TransportError("ConnectWise Manage ticketing is not enabled.")
 
         if not settings.CONNECTWISEMANAGE_CLIENTID:
-            return "ConnectWise Manage Developer ClientID is not set"
+            raise TransportError("ConnectWise Manage Developer ClientID is not set.")
 
         manage_tickets_baseURL = f"{self.channel.connectwisemanage_url}/v4_6_release/apis/3.0/service/tickets"
         
