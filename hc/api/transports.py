@@ -826,16 +826,13 @@ class Signal(Transport):
 
     def _read_replies(self, payload_bytes):
         """Send a request to signal-cli over UNIX socket. Read and yield replies.
-
         This method:
         * opens UNIX socket
         * sends the request data (JSON RPC data encoded as bytes)
         * reads newline-terminated responses and yields them
-
         Individual sendall and recv operations have a timeout of 15 seconds.
         This method also keeps track of total time spent in the method, and raises
         an exception when the total time exceeds 15 seconds.
-
         """
 
         start = time.time()
@@ -869,21 +866,9 @@ class Signal(Transport):
         if not TokenBucket.authorize_signal(self.channel.phone_number):
             raise TransportError("Rate limit exceeded")
 
-        try:
-            dbus.SystemBus().call_blocking(
-                "org.asamk.Signal",
-                "/org/asamk/Signal",
-                "org.asamk.Signal",
-                "sendMessage",
-                "sasas",
-                (text, [], [self.channel.phone_number]),
-                timeout=30,
-            )
-        except dbus.exceptions.DBusException as e:
-            if "NotFoundException" in str(e):
-                return "Recipient not found"
-
-            return "signal-cli call failed"
+        ctx = {"check": check, "down_checks": self.down_checks(check)}
+        text = tmpl("signal_message.html", **ctx)
+        self.send(self.channel.phone_number, text)
 
 class ConnectWiseManage(HttpTransport):
     @classmethod
