@@ -59,13 +59,6 @@ def site_root():
 
 
 @register.simple_tag
-def site_scheme():
-    parts = settings.SITE_ROOT.split("://")
-    assert parts[0] in ("http", "https")
-    return parts[0]
-
-
-@register.simple_tag
 def site_hostname():
     parts = settings.SITE_ROOT.split("://")
     return parts[1]
@@ -160,7 +153,7 @@ def down_title(check):
 
 @register.filter
 def break_underscore(s):
-    """ Add non-breaking-space characters after underscores. """
+    """ Add zero-width-space characters after underscores. """
 
     if len(s) > 30:
         s = s.replace("_", "_\u200b")

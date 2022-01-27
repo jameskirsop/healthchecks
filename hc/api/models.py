@@ -4,25 +4,30 @@ import hashlib
 import json
 import time
 import uuid
-from datetime import datetime, timedelta as td
+from datetime import datetime, timedelta as td, timezone
 
 from cronsim import CronSim
 from django.conf import settings
 from django.core.signing import TimestampSigner
 from django.db import models
 from django.urls import reverse
-from django.utils import timezone
+from django.utils.timezone import now
 from django.utils.text import slugify
 from hc.accounts.models import Project
 from hc.api import transports
 from hc.lib import emails
 from hc.lib.date import month_boundaries
-import pytz
+
+try:
+    from zoneinfo import ZoneInfo
+except ImportError:
+    from backports.zoneinfo import ZoneInfo
+
 
 STATUSES = (("up", "Up"), ("down", "Down"), ("new", "New"), ("paused", "Paused"))
 DEFAULT_TIMEOUT = td(days=1)
 DEFAULT_GRACE = td(hours=1)
-NEVER = datetime(3000, 1, 1, tzinfo=pytz.UTC)
+NEVER = datetime(3000, 1, 1, tzinfo=timezone.utc)
 CHECK_KINDS = (("simple", "Simple"), ("cron", "Cron"))
 # max time between start and ping where we will consider both events related:
 MAX_DELTA = td(hours=24)
@@ -159,7 +164,7 @@ class Check(models.Model):
         """
 
         # NEVER is a constant sentinel value (year 3000).
-        # Using None instead would make the logic clunky.
+        # Using None instead would make the min() logic clunky.
         result = NEVER
 
         if self.kind == "simple" and self.status == "up":
@@ -168,9 +173,7 @@ class Check(models.Model):
             # The complex case, next ping is expected based on cron schedule.
             # Don't convert to naive datetimes (and so avoid ambiguities around
             # DST transitions). cronsim will handle the timezone-aware datetimes.
-
-            zone = pytz.timezone(self.tz)
-            last_local = timezone.localtime(self.last_ping, zone)
+            last_local = self.last_ping.astimezone(ZoneInfo(self.tz))
             result = next(CronSim(self.schedule, last_local))
 
         if with_started and self.last_start and self.status != "down":
@@ -191,14 +194,13 @@ class Check(models.Model):
         if grace_start is not None:
             return grace_start + self.grace
 
-    def get_status(self, now=None, with_started=False):
+    def get_status(self, with_started=False):
         """ Return current status for display. """
 
-        if now is None:
-            now = timezone.now()
+        frozen_now = now()
 
         if self.last_start:
-            if now >= self.last_start + self.grace:
+            if frozen_now >= self.last_start + self.grace:
                 return "down"
             elif with_started:
                 return "started"
@@ -208,16 +210,13 @@ class Check(models.Model):
 
         grace_start = self.get_grace_start(with_started=with_started)
         grace_end = grace_start + self.grace
-        if now >= grace_end:
+        if frozen_now >= grace_end:
             return "down"
 
-        if now >= grace_start:
+        if frozen_now >= grace_start:
             return "grace"
 
         return "up"
-
-    def get_status_with_started(self):
-        return self.get_status(with_started=True)
 
     def assign_all_channels(self):
         channels = Channel.objects.filter(project=self.project)
@@ -281,18 +280,18 @@ class Check(models.Model):
         return result
 
     def ping(self, remote_addr, scheme, method, ua, body, action, exitstatus=None):
-        now = timezone.now()
+        frozen_now = now()
 
         if self.status == "paused" and self.manual_resume:
             action = "ign"
 
         if action == "start":
-            self.last_start = now
+            self.last_start = frozen_now
             # Don't update "last_ping" field.
         elif action == "ign":
             pass
         else:
-            self.last_ping = now
+            self.last_ping = frozen_now
             if self.last_start:
                 self.last_duration = self.last_ping - self.last_start
                 self.last_start = None
@@ -317,7 +316,7 @@ class Check(models.Model):
 
         ping = Ping(owner=self)
         ping.n = self.n_pings
-        ping.created = now
+        ping.created = frozen_now
         if action in ("start", "fail", "ign"):
             ping.kind = action
 
@@ -371,7 +370,7 @@ class Check(models.Model):
 
         # Iterate through flips and month boundaries in reverse order,
         # and for each "down" event increase the counters in `totals`.
-        dt, status = timezone.now(), self.status
+        dt, status = now(), self.status
         for prev_dt, prev_status in sorted(events, reverse=True):
             if status == "down":
                 delta = dt - prev_dt
@@ -400,7 +399,7 @@ class Ping(models.Model):
     id = models.BigAutoField(primary_key=True)
     n = models.IntegerField(null=True)
     owner = models.ForeignKey(Check, models.CASCADE)
-    created = models.DateTimeField(default=timezone.now)
+    created = models.DateTimeField(default=now)
     kind = models.CharField(max_length=6, blank=True, null=True)
     scheme = models.CharField(max_length=10, default="http")
     remote_addr = models.GenericIPAddressField(blank=True, null=True)
@@ -429,6 +428,7 @@ class Channel(models.Model):
     kind = models.CharField(max_length=20, choices=CHANNEL_KINDS)
     value = models.TextField(blank=True)
     email_verified = models.BooleanField(default=False)
+    disabled = models.BooleanField(null=True)
     last_notify = models.DateTimeField(null=True, blank=True)
     last_error = models.CharField(max_length=200, blank=True)
     checks = models.ManyToManyField(Check)
@@ -553,15 +553,16 @@ class Channel(models.Model):
         n.error = "Sending"
         n.save()
 
-        # These are not database fields. It is just a convenient way to pass
-        # status_url and the is_test flag to transport classes.
-        check.is_test = is_test
-        check.status_url = n.status_url()
+        error, disabled = "", self.disabled
+        try:
+            self.transport.notify(check, notification=n)
+        except transports.TransportError as e:
+            disabled = True if e.permanent else disabled
+            error = e.message
 
-        error = self.transport.notify(check) or ""
         Notification.objects.filter(id=n.id).update(error=error)
         Channel.objects.filter(id=self.id).update(
-            last_notify=timezone.now(), last_error=error
+            last_notify=now(), last_error=error, disabled=disabled
         )
 
         return error
@@ -718,6 +719,12 @@ class Channel(models.Model):
     def telegram_name(self):
         assert self.kind == "telegram"
         return self.json.get("name")
+
+    def update_telegram_id(self, new_chat_id) -> None:
+        doc = self.json
+        doc["id"] = new_chat_id
+        self.value = json.dumps(doc)
+        self.save()
 
     @property
     def pd_service_key(self):
@@ -921,7 +928,7 @@ class Flip(models.Model):
         if self.new_status not in ("up", "down"):
             raise NotImplementedError("Unexpected status: %s" % self.status)
 
-        for channel in self.owner.channel_set.all():
+        for channel in self.owner.channel_set.exclude(disabled=True):
             start = time.time()
             error = channel.notify(self.owner)
             if error == "no-op":
@@ -933,16 +940,16 @@ class Flip(models.Model):
 class TokenBucket(models.Model):
     value = models.CharField(max_length=80, unique=True)
     tokens = models.FloatField(default=1.0)
-    updated = models.DateTimeField(default=timezone.now)
+    updated = models.DateTimeField(default=now)
 
     @staticmethod
     def authorize(value, capacity, refill_time_secs):
-        now = timezone.now()
+        frozen_now = now()
         obj, created = TokenBucket.objects.get_or_create(value=value)
 
         if not created:
             # Top up the bucket:
-            delta_secs = (now - obj.updated).total_seconds()
+            delta_secs = (frozen_now - obj.updated).total_seconds()
             obj.tokens = min(1.0, obj.tokens + delta_secs / refill_time_secs)
 
         obj.tokens -= 1.0 / capacity
@@ -953,7 +960,7 @@ class TokenBucket(models.Model):
         # Race condition: two concurrent authorize calls can overwrite each
         # other's changes. It's OK to be a little inexact here for the sake
         # of simplicity.
-        obj.updated = now
+        obj.updated = frozen_now
         obj.save()
 
         return True

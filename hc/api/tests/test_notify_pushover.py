@@ -8,8 +8,10 @@ from django.utils.timezone import now
 from hc.api.models import Channel, Check, Notification, TokenBucket
 from hc.test import BaseTestCase
 
+API = "https://api.pushover.net/1"
 
-class NotifyTestCase(BaseTestCase):
+
+class NotifyPushoverTestCase(BaseTestCase):
     def _setup_data(self, value, status="down", email_verified=True):
         self.check = Check(project=self.project)
         self.check.status = status
@@ -24,24 +26,31 @@ class NotifyTestCase(BaseTestCase):
         self.channel.checks.add(self.check)
 
     @patch("hc.api.transports.requests.request")
-    def test_pushover(self, mock_post):
+    def test_it_works(self, mock_post):
         self._setup_data("123|0")
         mock_post.return_value.status_code = 200
 
         self.channel.notify(self.check)
-        assert Notification.objects.count() == 1
+        self.assertEqual(Notification.objects.count(), 1)
 
         args, kwargs = mock_post.call_args
+        self.assertEqual(args[1], API + "/messages.json")
+
         payload = kwargs["data"]
         self.assertIn("DOWN", payload["title"])
+        self.assertIn(self.check.cloaked_url(), payload["message"])
+        # Only one check in the project, so there should be no note about
+        # other checks:
+        self.assertNotIn("All the other checks are up.", payload["message"])
+        self.assertEqual(payload["tags"], self.check.unique_key)
 
     @patch("hc.api.transports.requests.request")
-    def test_pushover_up_priority(self, mock_post):
+    def test_it_supports_up_priority(self, mock_post):
         self._setup_data("123|0|2", status="up")
         mock_post.return_value.status_code = 200
 
         self.channel.notify(self.check)
-        assert Notification.objects.count() == 1
+        self.assertEqual(Notification.objects.count(), 1)
 
         args, kwargs = mock_post.call_args
         payload = kwargs["data"]
@@ -61,5 +70,78 @@ class NotifyTestCase(BaseTestCase):
         obj.save()
 
         self.channel.notify(self.check)
-        n = Notification.objects.first()
+        n = Notification.objects.get()
         self.assertEqual(n.error, "Rate limit exceeded")
+
+    @patch("hc.api.transports.requests.request")
+    def test_it_cancels_emergency_notification(self, mock_post):
+        self._setup_data("123|2|0", status="up")
+        mock_post.return_value.status_code = 200
+
+        self.channel.notify(self.check)
+        self.assertEqual(Notification.objects.count(), 1)
+
+        self.assertEqual(mock_post.call_count, 2)
+
+        cancel_args, cancel_kwargs = mock_post.call_args_list[0]
+        expected = "/receipts/cancel_by_tag/%s.json" % self.check.unique_key
+        self.assertEqual(cancel_args[1], API + expected)
+
+        up_args, up_kwargs = mock_post.call_args_list[1]
+        payload = up_kwargs["data"]
+        self.assertIn("UP", payload["title"])
+
+    @patch("hc.api.transports.requests.request")
+    def test_it_shows_all_other_checks_up_note(self, mock_post):
+        self._setup_data("123|0")
+        mock_post.return_value.status_code = 200
+
+        other = Check(project=self.project)
+        other.name = "Foobar"
+        other.status = "up"
+        other.last_ping = now() - td(minutes=61)
+        other.save()
+
+        self.channel.notify(self.check)
+
+        args, kwargs = mock_post.call_args
+        payload = kwargs["data"]
+        self.assertIn("All the other checks are up.", payload["message"])
+
+    @patch("hc.api.transports.requests.request")
+    def test_it_lists_other_down_checks(self, mock_post):
+        self._setup_data("123|0")
+        mock_post.return_value.status_code = 200
+
+        other = Check(project=self.project)
+        other.name = "Foobar"
+        other.status = "down"
+        other.last_ping = now() - td(minutes=61)
+        other.save()
+
+        self.channel.notify(self.check)
+
+        args, kwargs = mock_post.call_args
+        payload = kwargs["data"]
+        self.assertIn("The following checks are also down", payload["message"])
+        self.assertIn("Foobar", payload["message"])
+        self.assertIn(other.cloaked_url(), payload["message"])
+
+    @patch("hc.api.transports.requests.request")
+    def test_it_does_not_show_more_than_10_other_checks(self, mock_post):
+        self._setup_data("123|0")
+        mock_post.return_value.status_code = 200
+
+        for i in range(0, 11):
+            other = Check(project=self.project)
+            other.name = f"Foobar #{i}"
+            other.status = "down"
+            other.last_ping = now() - td(minutes=61)
+            other.save()
+
+        self.channel.notify(self.check)
+
+        args, kwargs = mock_post.call_args
+        payload = kwargs["data"]
+        self.assertNotIn("Foobar", payload["message"])
+        self.assertIn("11 other checks are also down.", payload["message"])
