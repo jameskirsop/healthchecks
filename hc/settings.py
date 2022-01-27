@@ -60,6 +60,7 @@ INSTALLED_APPS = (
 
 MIDDLEWARE = (
     "django.middleware.security.SecurityMiddleware",
+    "whitenoise.middleware.WhiteNoiseMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
     "django.middleware.common.CommonMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
@@ -155,6 +156,7 @@ LOCALE_PATHS = (os.path.join(BASE_DIR, "locale"),)
 
 SITE_ROOT = os.getenv("SITE_ROOT", "http://localhost:8000")
 SITE_NAME = os.getenv("SITE_NAME", "Mychecks")
+SITE_LOGO_URL = os.getenv("SITE_LOGO_URL")
 MASTER_BADGE_LABEL = os.getenv("MASTER_BADGE_LABEL", SITE_NAME)
 PING_ENDPOINT = os.getenv("PING_ENDPOINT", SITE_ROOT + "/ping/")
 PING_EMAIL_DOMAIN = os.getenv("PING_EMAIL_DOMAIN", "localhost")
@@ -169,6 +171,13 @@ STATICFILES_FINDERS = (
 )
 COMPRESS_OFFLINE = True
 COMPRESS_CSS_HASHING_METHOD = "content"
+
+
+def immutable_file_test(path, url):
+    return url.startswith("/static/CACHE/") or url.startswith("/static/fonts/")
+
+
+WHITENOISE_IMMUTABLE_FILE_TEST = immutable_file_test
 
 # SMTP credentials for sending email
 EMAIL_HOST = os.getenv("EMAIL_HOST", "")
@@ -185,6 +194,10 @@ RP_ID = os.getenv("RP_ID")
 
 # Apprise
 APPRISE_ENABLED = envbool("APPRISE_ENABLED", "False")
+
+# Connectwise Manage
+CONNECTWISEMANAGE_ENABLED = envbool("CONNECTWISEMANAGE_ENABLED", "True")
+CONNECTWISEMANAGE_CLIENTID = os.getenv('CONNECTWISEMANAGE_CLIENTID')
 
 # Discord integration
 DISCORD_CLIENT_ID = os.getenv("DISCORD_CLIENT_ID")
@@ -233,7 +246,7 @@ PUSHBULLET_CLIENT_SECRET = os.getenv("PUSHBULLET_CLIENT_SECRET")
 SHELL_ENABLED = envbool("SHELL_ENABLED", "False")
 
 # Signal
-SIGNAL_CLI_ENABLED = envbool("SIGNAL_CLI_ENABLED", "False")
+SIGNAL_CLI_SOCKET = os.getenv("SIGNAL_CLI_SOCKET")
 
 # Slack integration
 SLACK_CLIENT_ID = os.getenv("SLACK_CLIENT_ID")

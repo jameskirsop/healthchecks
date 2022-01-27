@@ -30,6 +30,7 @@
     <link rel="stylesheet" href="{% static 'css/add_credential.css' %}" type="text/css">
     <link rel="stylesheet" href="{% static 'css/add_project_modal.css' %}" type="text/css">
     <link rel="stylesheet" href="{% static 'css/add_pushover.css' %}" type="text/css">
+    <link rel="stylesheet" href="{% static 'css/add_connectwisemanage.css' %}" type="text/css">
     <link rel="stylesheet" href="{% static 'css/appearance.css' %}" type="text/css">
     <link rel="stylesheet" href="{% static 'css/webhook_form.css' %}" type="text/css">
     <link rel="stylesheet" href="{% static 'css/badges.css' %}" type="text/css">
@@ -56,8 +57,9 @@
     <link rel="stylesheet" href="{% static 'css/settings.css' %}" type="text/css">
     <link rel="stylesheet" href="{% static 'css/snippet-copy.css' %}" type="text/css">
     <link rel="stylesheet" href="{% static 'css/syntax.css' %}" type="text/css">
-    <link rel="stylesheet" href="{% static 'css/welcome.css' %}" type="text/css">
     <link rel="stylesheet" href="{% static 'css/set_password.css' %}" type="text/css">
+    <link rel="stylesheet" href="{% static 'css/project.css' %}" type="text/css">
+    <link rel="stylesheet" href="{% static 'css/signup.css' %}" type="text/css">
     {% endcompress %}
 </head>
 <body class="page-{{ page }}{% if request.user.is_authenticated and request.profile.theme == 'dark' %} dark{% endif%}">
@@ -82,19 +84,15 @@
             {% if request.user.is_authenticated and project %}
                 {{ project }}
                 <span class="caret"></span>
-            {% elif request.user.is_authenticated%}
-                <img
-                    id="logo"
-                    height="50"
-                    src="{% static 'img/logo.png'%}"
-                    srcset="{% static 'img/logo.png'%} 1x, {% static 'img/logo@2x.png'%} 2x"
-                    alt="{{ site_name }}">
             {% else %}
                 <img
                     id="logo"
                     height="50"
-                    src="{% static 'img/logo-full.png'%}"
-                    srcset="{% static 'img/logo-full.png'%} 1x, {% static 'img/logo-full@2x.png'%} 2x"
+                    {% if site_logo_url %}
+                    src="{{ site_logo_url }}"
+                    {% else %}
+                    src="{% static 'img/logo.png' %}"
+                    {% endif %}
                     alt="{{ site_name }}">
             {% endif %}
             </a>
@@ -241,7 +239,7 @@
 
     {% block scripts %}
     {% compress js %}
-    <script src="{% static 'js/jquery-2.1.4.min.js' %}"></script>
+    <script src="{% static 'js/jquery-3.6.0.min.js' %}"></script>
     <script src="{% static 'js/bootstrap.min.js' %}"></script>
     {% endcompress %}
     {% endblock %}

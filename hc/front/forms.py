@@ -15,6 +15,14 @@ from hc.front.validators import (
 import requests
 
 
+def _is_latin1(s):
+    try:
+        s.encode("latin-1")
+        return True
+    except UnicodeError:
+        return False
+
+
 class HeadersField(forms.Field):
     message = """Use "Header-Name: value" pairs, one per line."""
 
@@ -34,6 +42,11 @@ class HeadersField(forms.Field):
             n, v = n.strip(), v.strip()
             if not n or not v:
                 raise ValidationError(message=self.message)
+
+            if not _is_latin1(n):
+                raise ValidationError(
+                    message="Header names must not contain special characters"
+                )
 
             headers[n] = v
 
@@ -83,8 +96,8 @@ class FilteringRulesForm(forms.Form):
 
 
 class TimeoutForm(forms.Form):
-    timeout = forms.IntegerField(min_value=60, max_value=2592000)
-    grace = forms.IntegerField(min_value=60, max_value=2592000)
+    timeout = forms.IntegerField(min_value=60, max_value=31536000)
+    grace = forms.IntegerField(min_value=60, max_value=31536000)
 
     def clean_timeout(self):
         return td(seconds=self.cleaned_data["timeout"])
@@ -127,7 +140,7 @@ class AddPushoverForm(forms.Form):
         return "%s|%s|%s" % (key, prio, prio_up)
 
 
-class AddEmailForm(forms.Form):
+class EmailForm(forms.Form):
     error_css_class = "has-error"
     value = forms.EmailField(max_length=100)
     down = forms.BooleanField(required=False, initial=True)
@@ -141,6 +154,9 @@ class AddEmailForm(forms.Form):
 
         if not down and not up:
             self.add_error("down", "Please select at least one.")
+
+    def get_value(self):
+        return json.dumps(dict(self.cleaned_data), sort_keys=True)
 
 
 class AddUrlForm(forms.Form):
@@ -216,6 +232,15 @@ class PhoneUpDownForm(PhoneNumberForm):
     up = forms.BooleanField(required=False, initial=True)
     down = forms.BooleanField(required=False, initial=True)
 
+    def clean(self):
+        super().clean()
+
+        down = self.cleaned_data.get("down")
+        up = self.cleaned_data.get("up")
+
+        if not down and not up:
+            self.add_error("down", "Please select at least one.")
+
     def get_json(self):
         return json.dumps(
             {
@@ -245,6 +270,11 @@ class AddMatrixForm(forms.Form):
         if r.status_code == 429:
             raise forms.ValidationError(
                 "Matrix server returned status code 429 (Too Many Requests), "
+                "please try again later."
+            )
+        if r.status_code == 502:
+            raise forms.ValidationError(
+                "Matrix server returned status code 502 (Bad Gateway), "
                 "please try again later."
             )
 
@@ -290,3 +320,19 @@ class AddTrelloForm(forms.Form):
 
     def get_value(self):
         return json.dumps(dict(self.cleaned_data), sort_keys=True)
+
+class AddConnectWiseManageFormBase(forms.Form):
+    url = forms.URLField()
+    company = forms.CharField(max_length=80)
+    public_key = forms.CharField(max_length=60)
+    private_key = forms.CharField(max_length=60)
+
+    def get_value(self):
+        return json.dumps(dict(self.cleaned_data), sort_keys=True)
+
+class AddConnectWiseManageFormComplete(AddConnectWiseManageFormBase):
+    board = forms.CharField(max_length=60)
+    ticket_company = forms.IntegerField(required=False)
+    status_down = forms.CharField(max_length=60,required=False)
+    status_up = forms.CharField(max_length=60,required=False)
+

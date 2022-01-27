@@ -13,7 +13,7 @@ class UpdateCheckTestCase(BaseTestCase):
 
     def post(self, code, data):
         url = "/api/v1/checks/%s" % code
-        return self.client.post(url, data, content_type="application/json")
+        return self.csrf_client.post(url, data, content_type="application/json")
 
     def test_it_works(self):
         self.check.last_ping = now()
@@ -38,6 +38,7 @@ class UpdateCheckTestCase(BaseTestCase):
         doc = r.json()
         assert "ping_url" in doc
         self.assertEqual(doc["name"], "Foo")
+        self.assertEqual(doc["slug"], "foo")
         self.assertEqual(doc["tags"], "bar,baz")
         self.assertEqual(doc["desc"], "My description")
         self.assertEqual(doc["n_pings"], 0)
@@ -319,4 +320,17 @@ class UpdateCheckTestCase(BaseTestCase):
 
     def test_it_rejects_bad_methods_value(self):
         r = self.post(self.check.code, {"api_key": "X" * 32, "methods": "bad-value"})
+        self.assertEqual(r.status_code, 400)
+
+    def test_it_accepts_60_days_timeout(self):
+        payload = {"api_key": "X" * 32, "timeout": 60 * 24 * 3600}
+        r = self.post(self.check.code, payload)
+        self.assertEqual(r.status_code, 200)
+
+        self.check.refresh_from_db()
+        self.assertEqual(self.check.timeout.total_seconds(), 60 * 24 * 3600)
+
+    def test_it_rejects_out_of_range_timeout(self):
+        payload = {"api_key": "X" * 32, "timeout": 500 * 24 * 3600}
+        r = self.post(self.check.code, payload)
         self.assertEqual(r.status_code, 400)

@@ -73,17 +73,27 @@
         {% endif %}
 
         <div id="how-to-ping" class="details-block">
-            <h2>How To Ping</h2>
+            <h2>
+                How To Ping
+                {% if rw %}
+                    <div class="btn-group pull-right">
+                        <a href="?urls=uuid" class="btn btn-default btn-xs {% if not project.show_slugs %}active{% endif %}">uuid</a>
+                        <a href="?urls=slug" class="btn btn-default btn-xs {% if project.show_slugs %}active{% endif %}">slug</a>
+                </div>
+                {% endif %}
+            </h2>
             <div>
                 <p>
                     Keep this check up by making HTTP
                     {% if check.methods == "POST" %}POST{% endif %}
                     requests to this URL:
                 </p>
+                {% if check.url %}
                 <code>{{ check.url }}</code>
-                <p>
-                    Or by sending emails to this address:
-                </p>
+                {% else %}
+                <code>(unavailable, set name first)</code>
+                {% endif %}
+                <p>Ping by sending email:</p>
                 <code>{{ check.email }}</code>
 
                 <p>You can also explicitly
@@ -101,6 +111,7 @@
                     data-target="#filtering-rules-modal"
                     class="btn btn-sm btn-default">Filtering Rules&hellip;</button>
                 {% endif %}
+                {% if check.url %}
                 <button
                     data-toggle="modal"
                     data-target="#show-usage-modal"
@@ -109,6 +120,7 @@
                     data-label="Copy URL"
                     data-clipboard-text="{{ check.url }}"
                     class="btn btn-sm btn-default copy-btn">Copy URL</button>
+                {% endif %}
             </div>
         </div>
 
@@ -142,10 +154,21 @@
                 </form>
                 {% endif %}
 
+                {% if check.url %}
+                {% if project.show_slugs and not project.ping_key %}
+                    {% if rw %}
+                    <button
+                        data-toggle="modal"
+                        data-target="#no-ping-key-modal"
+                        class="btn btn-sm btn-default">Ping Now!</button>
+                    {% endif %}
+                {% else %}
                 <button
                     id="ping-now"
                     data-url="{{ check.url }}"
                     class="btn btn-sm btn-default">Ping Now!</button>
+                {% endif %}
+                {% endif %}
             </div>
         </div>
 
@@ -158,7 +181,7 @@
                     <td>
                         <span class="value">{{ check.timeout|hc_duration }}</span>
                         <div class="subtitle">
-                            (Expected time between pings)
+                            (The expected time between pings)
                         </div>
                     </td>
                     {% elif check.kind == "cron" %}
@@ -181,7 +204,7 @@
                     <td>
                         <span class="value">{{ check.grace|hc_duration }}</span>
                         <div class="subtitle">
-                            (When a check is late, how long to wait until an alert is sent)
+                            (When a check is late, how long to wait to send an alert)
                         </div>
                     </td>
                 </tr>
@@ -235,7 +258,7 @@
         {% if rw %}
         <div class="details-block">
             <h2>Danger Zone</h2>
-            <p>Copy, Transfer, or permanently remove this check.</p>
+            <p>Copy, transfer, or permanently remove this check.</p>
 
             <div class="text-right">
                 {% if project.num_checks_available > 0 %}
@@ -317,11 +340,34 @@
 {% include "front/filtering_rules_modal.html" %}
 {% include "front/copy_modal.html" %}
 
+{% if rw and project.show_slugs and not project.ping_key %}
+<div id="no-ping-key-modal" class="modal">
+    <div class="modal-dialog">
+        <div class="modal-content">
+            <div class="modal-header">
+                <button type="button" class="close" data-dismiss="modal">&times;</button>
+                <h4>Ping Key Required</h4>
+            </div>
+            <div class="modal-body">
+                <p>This project does not yet have a ping key.<br />
+                   To ping this check, please generate the
+                   ping key first.
+                </p>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-default" data-dismiss="modal">Cancel</button>
+                <a href="{% url 'hc-project-settings' project.code %}" class="btn btn-primary">Open Project Settings</a>
+            </div>
+        </div>
+    </div>
+</div>
+{% endif %}
+
 {% endblock %}
 
 {% block scripts %}
 {% compress js %}
-<script src="{% static 'js/jquery-2.1.4.min.js' %}"></script>
+<script src="{% static 'js/jquery-3.6.0.min.js' %}"></script>
 <script src="{% static 'js/bootstrap.min.js' %}"></script>
 <script src="{% static 'js/selectize.min.js' %}"></script>
 <script src="{% static 'js/clipboard.min.js' %}"></script>

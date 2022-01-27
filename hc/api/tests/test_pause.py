@@ -1,4 +1,5 @@
 from datetime import timedelta as td
+import json
 
 from django.utils.timezone import now
 from hc.api.models import Check
@@ -13,12 +14,20 @@ class PauseTestCase(BaseTestCase):
         self.url = f"/api/v1/checks/{self.check.code}/pause"
 
     def test_it_works(self):
-        r = self.client.post(
+        r = self.csrf_client.post(
             self.url, "", content_type="application/json", HTTP_X_API_KEY="X" * 32
         )
 
         self.assertEqual(r.status_code, 200)
         self.assertEqual(r["Access-Control-Allow-Origin"], "*")
+
+        self.check.refresh_from_db()
+        self.assertEqual(self.check.status, "paused")
+
+    def test_it_accepts_api_key_in_post_body(self):
+        payload = json.dumps({"api_key": "X" * 32})
+        r = self.csrf_client.post(self.url, payload, content_type="application/json")
+        self.assertEqual(r.status_code, 200)
 
         self.check.refresh_from_db()
         self.assertEqual(self.check.status, "paused")
@@ -85,3 +94,10 @@ class PauseTestCase(BaseTestCase):
 
         self.profile.refresh_from_db()
         self.assertIsNone(self.profile.next_nag_date)
+
+    def test_it_rejects_non_dict_post_body(self):
+        r = self.csrf_client.post(self.url, "123", content_type="application/json")
+        self.assertEqual(r.status_code, 400)
+        self.assertEqual(
+            r.json()["error"], "json validation error: value is not an object"
+        )

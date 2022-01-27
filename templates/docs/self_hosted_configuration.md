@@ -439,22 +439,35 @@ Note: be careful when using "Shell Commands" integration, and only enable it whe
 you fully trust the users of your Healthchecks instance. The commands will be executed
 by the `manage.py sendalerts` process, and will run with its system permissions.
 
-## `SIGNAL_CLI_ENABLED` {: #SIGNAL_CLI_ENABLED }
+## `SIGNAL_CLI_SOCKET` {: #SIGNAL_CLI_SOCKET }
 
-Default: `False`
+Default: `None`
 
-A boolean that turns on/off the [Signal](https://signal.org/) integration.
+The path to the signal-cli UNIX socket.
 
 Healthchecks uses [signal-cli](https://github.com/AsamK/signal-cli) to send Signal
-notifications. Healthcecks interacts with signal-cli over DBus.
+notifications. Healthcecks interacts with signal-cli over UNIX socket (requires
+signal-cli 0.10.0 or later).
 
 To enable the Signal integration:
 
-* Set up and configure signal-cli to listen on DBus system bus
-  ([instructions](https://github.com/AsamK/signal-cli/wiki/DBus-service)).
-  Make sure you can send test messages from command line, using the `dbus-send`
-  example given in the signal-cli instructions.
-* Set the `SIGNAL_CLI_ENABLED` environment variable to `True`.
+* Set up and configure signal-cli to expose JSON RPC on an UNIX socket
+  ([instructions](https://github.com/AsamK/signal-cli/wiki/JSON-RPC-service)).
+  Example: `signal-cli -a +xxxxxx daemon --socket /tmp/signal-cli-socket`
+* Put the socket's location in the `SIGNAL_CLI_SOCKET` environment variable.
+
+## `SITE_LOGO_URL` {: #SITE_LOGO_URL }
+
+Default: `None`
+
+An URL pointing to the image you want to use as the site logo. If not set,
+Healthchecks will use a fallback image (`/static/img/logo.png`).
+
+Example:
+
+```ini
+SITE_LOGO_URL=https://example.org/my-custom-logo.svg
+```
 
 ## `SITE_NAME` {: #SITE_NAME }
 

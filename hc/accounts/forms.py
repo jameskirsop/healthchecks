@@ -6,9 +6,9 @@ from django import forms
 from django.core.exceptions import ValidationError
 from django.contrib.auth import authenticate
 from django.contrib.auth.models import User
-from hc.accounts.models import REPORT_CHOICES
+from hc.accounts.models import REPORT_CHOICES, Member
 from hc.api.models import TokenBucket
-import pytz
+from hc.lib.tz import all_timezones
 
 
 class LowercaseEmailField(forms.EmailField):
@@ -49,8 +49,8 @@ class SignupForm(forms.Form):
         return v
 
     def clean_tz(self):
-        # Declare tz as "clean" only if we can find it in pytz.all_timezones
-        if self.cleaned_data["tz"] in pytz.all_timezones:
+        # Declare tz as "clean" only if we can find it in hc.lib.tz.all_timezones
+        if self.cleaned_data["tz"] in all_timezones:
             return self.cleaned_data["tz"]
 
         # Otherwise, return None, and *don't* throw a validation exception:
@@ -109,8 +109,8 @@ class ReportSettingsForm(forms.Form):
         return td(seconds=seconds)
 
     def clean_tz(self):
-        # Declare tz as "clean" only if we can find it in pytz.all_timezones
-        if self.cleaned_data["tz"] in pytz.all_timezones:
+        # Declare tz as "clean" only if we can find it in hc.lib.tz.all_timezones
+        if self.cleaned_data["tz"] in all_timezones:
             return self.cleaned_data["tz"]
 
         # Otherwise, return None, and *don't* throw a validation exception:
@@ -136,7 +136,7 @@ class ChangeEmailForm(forms.Form):
 
 class InviteTeamMemberForm(forms.Form):
     email = LowercaseEmailField(max_length=254)
-    rw = forms.BooleanField(required=False)
+    role = forms.ChoiceField(choices=Member.Role.choices)
 
 
 class RemoveTeamMemberForm(forms.Form):
@@ -151,7 +151,7 @@ class TransferForm(forms.Form):
     email = LowercaseEmailField()
 
 
-class AddCredentialForm(forms.Form):
+class AddWebAuthnForm(forms.Form):
     name = forms.CharField(max_length=100)
     client_data_json = Base64Field()
     attestation_object = Base64Field()
@@ -162,3 +162,18 @@ class WebAuthnForm(forms.Form):
     client_data_json = Base64Field()
     authenticator_data = Base64Field()
     signature = Base64Field()
+
+
+class TotpForm(forms.Form):
+    error_css_class = "has-error"
+    code = forms.RegexField(regex=r"^\d{6}$")
+
+    def __init__(self, totp, post=None, files=None):
+        self.totp = totp
+        super(TotpForm, self).__init__(post, files)
+
+    def clean_code(self):
+        if not self.totp.verify(self.cleaned_data["code"], valid_window=1):
+            raise forms.ValidationError("The code you entered was incorrect.")
+
+        return self.cleaned_data["code"]

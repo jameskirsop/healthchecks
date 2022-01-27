@@ -4,15 +4,15 @@
 [![Coverage Status](https://coveralls.io/repos/healthchecks/healthchecks/badge.svg?branch=master&service=github)](https://coveralls.io/github/healthchecks/healthchecks?branch=master)
 
 
-![Screenshot of Welcome page](/static/img/welcome.png?raw=true "Welcome Page")
-
 ![Screenshot of My Checks page](/static/img/my_checks.png?raw=true "My Checks Page")
 
 ![Screenshot of Period/Grace dialog](/static/img/period_grace.png?raw=true "Period/Grace Dialog")
 
 ![Screenshot of Cron dialog](/static/img/cron.png?raw=true "Cron Dialog")
 
-![Screenshot of Integrations page](/static/img/channels.png?raw=true "Integrations Page")
+![Screenshot of Check Details page](/static/img/check_details.png?raw=true "My Checks Page")
+
+![Screenshot of Badges page](/static/img/badges.png?raw=true "Integrations Page")
 
 Healthchecks is a cron job monitoring service. It listens for HTTP requests
 and email messages ("pings") from your cron jobs and scheduled tasks ("checks").
@@ -24,8 +24,8 @@ team management features: projects, team members, read-only access.
 
 The building blocks are:
 
-* Python 3.6+
-* Django 3
+* Python 3.8+
+* Django 4
 * PostgreSQL or MySQL
 
 Healthchecks is licensed under the BSD 3-clause license.
@@ -155,29 +155,17 @@ manager like [supervisor](http://supervisord.org/) or systemd.
 
 ## Database Cleanup
 
-With time and use the Healthchecks database will grow in size. You may
-decide to prune old data: inactive user accounts, old checks not assigned
-to users, records of outgoing email messages and records of received pings.
-There are separate Django management commands for each task:
+Healthchecks deletes old entries from `api_ping` and `api_notification`
+tables automatically. By default, Healthchecks keeps the 100 most recent
+pings for every check. You can set the limit higher to keep a longer history:
+go to the Administration Panel, look up user's **Profile** and modify its
+"Ping log limit" field.
 
-* Remove old records from `api_ping` table. For each check, keep 100 most
-  recent pings:
+For each check, Healthchecks removes notifications that are older than the
+oldest stored ping for same check.
 
-    ```
-    $ ./manage.py prunepings
-    ```
-
-  Note: 100 is the default value but you can configure a different
-  limit per-user. To do that, go to the
-  Administration Panel, look up user's **Profile** and modify its
-  "Ping log limit" field.
-
-* Remove old records of sent notifications. For each check, remove
-  notifications that are older than the oldest stored ping for same check.
-
-    ```
-    $ ./manage.py prunenotifications
-    ```
+Healthchecks also provides management commands for cleaning up
+`auth_user`, `api_tokenbucket` and `api_flip` tables.
 
 * Remove user accounts that match either of these conditions:
   * Account was created more than 6 months ago, and user has never logged in.
@@ -305,21 +293,24 @@ To enable the Pushover integration, you will need to:
 ### Signal
 
 Healthchecks uses [signal-cli](https://github.com/AsamK/signal-cli) to send Signal
-notifications. Healthcecks interacts with signal-cli over DBus.
+notifications. Healthcecks interacts with signal-cli over UNIX socket (requires
+signal-cli 0.10.0 or later).
 
 To enable the Signal integration:
 
-* Set up and configure signal-cli to listen on DBus system bus ([instructions](https://github.com/AsamK/signal-cli/wiki/DBus-service)).
-  Make sure you can send test messages from command line, using the `dbus-send`
-  example given in the signal-cli instructions.
-* Set the `SIGNAL_CLI_ENABLED` environment variable to `True`.
+* Set up and configure signal-cli to expose JSON RPC on an UNIX socket
+  ([instructions](https://github.com/AsamK/signal-cli/wiki/JSON-RPC-service)).
+  Example: `signal-cli -a +xxxxxx daemon --socket /tmp/signal-cli-socket`
+* Put the socket's location in the `SIGNAL_CLI_SOCKET` environment variable.
 
 
 ### Telegram
 
 * Create a Telegram bot by talking to the
 [BotFather](https://core.telegram.org/bots#6-botfather). Set the bot's name,
-description, user picture, and add a "/start" command.
+description, user picture, and add a "/start" command. To avoid user confusion,
+please do not use the Healthchecks.io logo as your bot's user picture, use
+your own logo.
 * After creating the bot you will have the bot's name and token. Put them
 in `TELEGRAM_BOT_NAME` and `TELEGRAM_TOKEN` environment variables.
 * Run `settelegramwebhook` management command. This command tells Telegram
@@ -331,7 +322,7 @@ where to forward channel messages by invoking Telegram's
     Done, Telegram's webhook set to: https://my-monitoring-project.com/integrations/telegram/bot/
     ```
 
-For this to work, your `SITE_ROOT` needs to be correct and use "https://"
+For this to work, your `SITE_ROOT` must be correct and must use the "https://"
 scheme.
 
 ### Apprise
@@ -381,36 +372,48 @@ To enable PagerDuty [Simple Install Flow](https://developer.pagerduty.com/docs/a
 * Copy the displayed app_id value (PXXXXX) and put it in the `PD_APP_ID` environment
   variable
 
+### ConnectWise Manage
+To enable the Manage integration you will need:
+
+* A ConnectWise (Partner) Developer Client ID which can be obtained from the [developer portal](https://developer.connectwise.com)
+* To add your Client ID as the `CONNECTWISEMANAGE_CLIENTID` environment variable
+
 ## Running in Production
 
 Here is a non-exhaustive list of pointers and things to check before launching a Healthchecks instance
 in production.
 
 * Environment variables, settings.py and local_settings.py.
-  * [DEBUG](https://docs.djangoproject.com/en/2.2/ref/settings/#debug). Make sure it is set to `False`.
-  * [ALLOWED_HOSTS](https://docs.djangoproject.com/en/2.2/ref/settings/#allowed-hosts). Make sure it
-    contains the correct domain name you want to use.
-  * Server Errors. When DEBUG=False, Django will not show detailed error pages, and will not print exception
-    tracebacks to standard output. To receive exception tracebacks in email,
-    review and edit the [ADMINS](https://docs.djangoproject.com/en/2.2/ref/settings/#admins) and
-    [SERVER_EMAIL](https://docs.djangoproject.com/en/2.2/ref/settings/#server-email) settings.
-    Another good option for receiving exception tracebacks is to use [Sentry](https://sentry.io/for/django/).
+  * [DEBUG](https://docs.djangoproject.com/en/2.2/ref/settings/#debug). Make sure it is
+    set to `False`.
+  * [ALLOWED_HOSTS](https://docs.djangoproject.com/en/2.2/ref/settings/#allowed-hosts).
+    Make sure it contains the correct domain name you want to use.
+  * Server Errors. When DEBUG=False, Django will not show detailed error pages, and
+    will not print exception tracebacks to standard output. To receive exception
+    tracebacks in email, review and edit the
+    [ADMINS](https://docs.djangoproject.com/en/2.2/ref/settings/#admins) and
+    [SERVER_EMAIL](https://docs.djangoproject.com/en/2.2/ref/settings/#server-email)
+    settings. Consider setting up exception logging with [Sentry](https://sentry.io/for/django/).
 * Management commands that need to be run during each deployment.
-  * This project uses [Django Compressor](https://django-compressor.readthedocs.io/en/stable/)
-    to combine the CSS and JS files. It is configured for offline compression – run the
-    `manage.py compress` command whenever files in the `/static/` directory change.
-  * This project uses Django's [staticfiles app](https://docs.djangoproject.com/en/2.2/ref/contrib/staticfiles/).
-    Run the `manage.py collectstatic` command whenever files in the `/static/`
-    directory change. This command collects all the static files inside the `static-collected` directory.
-    Configure your web server to serve files from this directory under the `/static/` prefix.
-  * Database migration should be run after each update to make sure the database schemas are up to date. You can do that with `./manage.py migrate`.
+  * `manage.py compress` – creates combined JS and CSS bundles and
+     places them in the `static-collected` directory.
+  * `manage.py collectstatic` – collects static files in the `static-collected`
+     directory.
+  * `manage.py migrate` – applies any pending database schema changes
+     and data migrations.
 * Processes that need to be running constantly.
-  * `manage.py runserver` is intended for development only. Do not use it in production,
-    instead consider using [uWSGI](https://uwsgi-docs.readthedocs.io/en/latest/) or
-    [gunicorn](https://gunicorn.org/).
-  * Make sure the `manage.py sendalerts` command is running and can survive server restarts.
-    On modern linux systems, a good option is to
-    [define a systemd service](https://github.com/healthchecks/healthchecks/issues/273#issuecomment-520560304) for it.
+  * `manage.py runserver` is intended for development only.
+     **Do not use it in production**, instead consider using
+     [uWSGI](https://uwsgi-docs.readthedocs.io/en/latest/) or
+     [gunicorn](https://gunicorn.org/).
+  *  `manage.py sendalerts` is the process that monitors checks and sends out
+     monitoring alerts. It must be always running, it must be started on reboot, and it
+     must be restarted if it itself crashes. On modern linux systems, a good option is
+     to [define a systemd service](https://github.com/healthchecks/healthchecks/issues/273#issuecomment-520560304)
+     for it.
+* Static files. Healthchecks serves static files on its own, no configuration
+  required. It uses the [Whitenoise library](http://whitenoise.evans.io/en/stable/index.html)
+  for this.
 * General
   * Make sure the database is secured well and is getting backed up regularly
   * Make sure the TLS certificates are secured well and are getting refreshed regularly

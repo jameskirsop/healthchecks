@@ -1,13 +1,17 @@
-from datetime import datetime, timedelta as td
+import base64
+from datetime import timedelta as td
 import email
 import json
 import os
 import re
 from secrets import token_urlsafe
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
+from django.http.response import HttpResponseServerError
+
+from requests.api import head
 
 from cron_descriptor import ExpressionDescriptor
-from croniter import croniter
+from cronsim.cronsim import CronSim, CronSimError
 from django.conf import settings
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
@@ -24,7 +28,7 @@ from django.http import (
 from django.shortcuts import get_object_or_404, redirect, render
 from django.template.loader import get_template, render_to_string
 from django.urls import reverse
-from django.utils import timezone
+from django.utils.timezone import now
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_POST
 from hc.accounts.models import Project, Member
@@ -46,13 +50,16 @@ from hc.front.templatetags.hc_extras import (
     down_title,
     sortchecks,
     site_hostname,
-    site_scheme,
 )
 from hc.lib import jsonschema
 from hc.lib.badges import get_badge_url
-import pytz
-from pytz.exceptions import UnknownTimeZoneError
+from hc.lib.tz import all_timezones
 import requests
+
+try:
+    from zoneinfo import ZoneInfo
+except ImportError:
+    from backports.zoneinfo import ZoneInfo
 
 
 VALID_SORT_VALUES = ("name", "-name", "last_ping", "-last_ping", "created")
@@ -96,7 +103,7 @@ def _get_check_for_user(request, code):
         return check, True
 
     membership = get_object_or_404(Member, project=check.project, user=request.user)
-    return check, membership.rw
+    return check, membership.is_rw
 
 
 def _get_rw_check_for_user(request, code):
@@ -120,7 +127,7 @@ def _get_channel_for_user(request, code):
         return channel, True
 
     membership = get_object_or_404(Member, project=channel.project, user=request.user)
-    return channel, membership.rw
+    return channel, membership.is_rw
 
 
 def _get_rw_channel_for_user(request, code):
@@ -143,7 +150,7 @@ def _get_project_for_user(request, project_code):
 
     membership = get_object_or_404(Member, project=project, user=request.user)
 
-    return project, membership.rw
+    return project, membership.is_rw
 
 
 def _get_rw_project_for_user(request, project_code):
@@ -159,9 +166,8 @@ def _get_rw_project_for_user(request, project_code):
 def _refresh_last_active_date(profile):
     """ Update last_active_date if it is more than a day old. """
 
-    now = timezone.now()
-    if profile.last_active_date is None or (now - profile.last_active_date).days > 0:
-        profile.last_active_date = now
+    if profile.last_active_date is None or (now() - profile.last_active_date).days > 0:
+        profile.last_active_date = now()
         profile.save()
 
 
@@ -174,10 +180,15 @@ def my_checks(request, code):
         request.profile.sort = request.GET["sort"]
         request.profile.save()
 
+    if request.GET.get("urls") in ("uuid", "slug") and rw:
+        project.show_slugs = request.GET["urls"] == "slug"
+        project.save()
+
     if request.session.get("last_project_id") != project.id:
         request.session["last_project_id"] = project.id
 
     q = Check.objects.filter(project=project)
+    q = q.select_related("project")
     checks = list(q.prefetch_related("channel_set"))
     sortchecks(checks, request.profile.sort)
 
@@ -204,6 +215,15 @@ def my_checks(request, code):
             if search not in search_key:
                 hidden_checks.add(check)
 
+    # Figure out which checks have ambiguous ping URLs
+    seen, ambiguous = set(), set()
+    if project.show_slugs:
+        for check in checks:
+            if check.slug and check.slug in seen:
+                ambiguous.add(check.slug)
+            else:
+                seen.add(check.slug)
+
     # Do we need to show the "Last Duration" header?
     show_last_duration = False
     for check in checks:
@@ -219,13 +239,14 @@ def my_checks(request, code):
         "num_down": num_down,
         "tags": pairs,
         "ping_endpoint": settings.PING_ENDPOINT,
-        "timezones": pytz.all_timezones,
+        "timezones": all_timezones,
         "project": project,
         "num_available": project.num_checks_available(),
         "sort": request.profile.sort,
         "selected_tags": selected_tags,
         "search": search,
         "hidden_checks": hidden_checks,
+        "ambiguous": ambiguous,
         "show_last_duration": show_last_duration,
     }
 
@@ -245,7 +266,7 @@ def status(request, code):
             {
                 "code": str(check.code),
                 "status": check.get_status(),
-                "last_ping": LAST_PING_TMPL.render(ctx),
+                "last_ping": LAST_PING_TMPL.render(ctx).strip(),
                 "started": check.last_start is not None,
             }
         )
@@ -295,42 +316,7 @@ def index(request):
 
         return render(request, "front/projects.html", ctx)
 
-    check = Check()
-
-    ctx = {
-        "page": "welcome",
-        "check": check,
-        "ping_url": check.url(),
-        "enable_apprise": settings.APPRISE_ENABLED is True,
-        "enable_call": settings.TWILIO_AUTH is not None,
-        "enable_discord": settings.DISCORD_CLIENT_ID is not None,
-        "enable_linenotify": settings.LINENOTIFY_CLIENT_ID is not None,
-        "enable_matrix": settings.MATRIX_ACCESS_TOKEN is not None,
-        "enable_mattermost": settings.MATTERMOST_ENABLED is True,
-        "enable_msteams": settings.MSTEAMS_ENABLED is True,
-        "enable_opsgenie": settings.OPSGENIE_ENABLED is True,
-        "enable_pagertree": settings.PAGERTREE_ENABLED is True,
-        "enable_pd": settings.PD_ENABLED is True,
-        "enable_pd_simple": settings.PD_APP_ID is not None,
-        "enable_prometheus": settings.PROMETHEUS_ENABLED is True,
-        "enable_pushbullet": settings.PUSHBULLET_CLIENT_ID is not None,
-        "enable_pushover": settings.PUSHOVER_API_TOKEN is not None,
-        "enable_shell": settings.SHELL_ENABLED is True,
-        "enable_signal": settings.SIGNAL_CLI_ENABLED is True,
-        "enable_slack": settings.SLACK_ENABLED is True,
-        "enable_slack_btn": settings.SLACK_CLIENT_ID is not None,
-        "enable_sms": settings.TWILIO_AUTH is not None,
-        "enable_spike": settings.SPIKE_ENABLED is True,
-        "enable_telegram": settings.TELEGRAM_TOKEN is not None,
-        "enable_trello": settings.TRELLO_APP_KEY is not None,
-        "enable_victorops": settings.VICTOROPS_ENABLED is True,
-        "enable_webhooks": settings.WEBHOOKS_ENABLED is True,
-        "enable_whatsapp": settings.TWILIO_USE_WHATSAPP,
-        "enable_zulip": settings.ZULIP_ENABLED is True,
-        "registration_open": settings.REGISTRATION_OPEN,
-    }
-
-    return render(request, "front/welcome.html", ctx)
+    return redirect("hc-login")
 
 
 def dashboard(request):
@@ -347,7 +333,8 @@ def serve_doc(request, doc="introduction"):
     if not os.path.exists(path):
         raise Http404("not found")
 
-    content = open(path, "r", encoding="utf-8").read()
+    with open(path, "r", encoding="utf-8") as f:
+        content = f.read()
 
     if not doc.startswith("self_hosted"):
         replaces = {
@@ -356,7 +343,7 @@ def serve_doc(request, doc="introduction"):
             "SITE_NAME": settings.SITE_NAME,
             "SITE_ROOT": settings.SITE_ROOT,
             "SITE_HOSTNAME": site_hostname(),
-            "SITE_SCHEME": site_scheme(),
+            "SITE_SCHEME": urlparse(settings.SITE_ROOT).scheme,
             "PING_ENDPOINT": settings.PING_ENDPOINT,
             "PING_URL": settings.PING_ENDPOINT + "your-uuid-here",
             "IMG_URL": os.path.join(settings.STATIC_URL, "img/docs"),
@@ -402,7 +389,7 @@ def update_name(request, code):
 
     form = forms.NameTagsForm(request.POST)
     if form.is_valid():
-        check.name = form.cleaned_data["name"]
+        check.set_name_slug(form.cleaned_data["name"])
         check.tags = form.cleaned_data["tags"]
         check.desc = form.cleaned_data["desc"]
         check.save()
@@ -454,7 +441,7 @@ def update_timeout(request, code):
         check.grace = td(minutes=form.cleaned_data["grace"])
 
     check.alert_after = check.going_down_after()
-    if check.status == "up" and check.alert_after < timezone.now():
+    if check.status == "up" and check.alert_after < now():
         # Checks can flip from "up" to "down" state as a result of changing check's
         # schedule.  We don't want to send notifications when changing schedule
         # interactively in the web UI. So we update the `alert_after` and `status`
@@ -477,20 +464,16 @@ def cron_preview(request):
     tz = request.POST.get("tz")
     ctx = {"tz": tz, "dates": []}
 
-    try:
-        zone = pytz.timezone(tz)
-        now_local = timezone.localtime(timezone.now(), zone)
-
-        if len(schedule.split()) != 5:
-            raise ValueError()
-
-        it = croniter(schedule, now_local)
-        for i in range(0, 6):
-            ctx["dates"].append(it.get_next(datetime))
-
-    except UnknownTimeZoneError:
+    if tz not in all_timezones:
         ctx["bad_tz"] = True
-    except:
+        return render(request, "front/cron_preview.html", ctx)
+
+    now_local = now().astimezone(ZoneInfo(tz))
+    try:
+        it = CronSim(schedule, now_local)
+        for i in range(0, 6):
+            ctx["dates"].append(next(it))
+    except CronSimError:
         ctx["bad_schedule"] = True
 
     if ctx["dates"]:
@@ -498,7 +481,7 @@ def cron_preview(request):
             descriptor = ExpressionDescriptor(schedule, use_24hour_time_format=True)
             ctx["desc"] = descriptor.get_description()
         except:
-            # We assume the schedule is valid if croniter accepts it.
+            # We assume the schedule is valid if cronsim accepts it.
             # If cron-descriptor throws an exception, don't show the description
             # to the user.
             pass
@@ -626,6 +609,10 @@ def details(request, code):
     _refresh_last_active_date(request.profile)
     check, rw = _get_check_for_user(request, code)
 
+    if request.GET.get("urls") in ("uuid", "slug") and rw:
+        check.project.show_slugs = request.GET["urls"] == "slug"
+        check.project.save()
+
     channels = Channel.objects.filter(project=check.project)
     channels = list(channels.order_by("created"))
 
@@ -641,7 +628,7 @@ def details(request, code):
         "rw": rw,
         "channels": channels,
         "enabled_channels": list(check.channel_set.all()),
-        "timezones": pytz.all_timezones,
+        "timezones": all_timezones,
         "downtimes": check.downtimes(months=3),
         "is_new": "new" in request.GET,
         "is_copied": "copied" in request.GET,
@@ -694,7 +681,7 @@ def copy(request, code):
         new_name = check.name[:90] + "... (copy)"
 
     copied = Check(project=check.project)
-    copied.name = new_name
+    copied.set_name_slug(new_name)
     copied.desc, copied.tags = check.desc, check.tags
     copied.subject, copied.subject_fail = check.subject, check.subject_fail
     copied.methods = check.methods
@@ -814,6 +801,7 @@ def channels(request, code):
         "channels": channels,
         "enable_apprise": settings.APPRISE_ENABLED is True,
         "enable_call": settings.TWILIO_AUTH is not None,
+        "enable_connectwisemanage": settings.CONNECTWISEMANAGE_ENABLED is not None,
         "enable_discord": settings.DISCORD_CLIENT_ID is not None,
         "enable_linenotify": settings.LINENOTIFY_CLIENT_ID is not None,
         "enable_matrix": settings.MATRIX_ACCESS_TOKEN is not None,
@@ -826,7 +814,7 @@ def channels(request, code):
         "enable_pushbullet": settings.PUSHBULLET_CLIENT_ID is not None,
         "enable_pushover": settings.PUSHOVER_API_TOKEN is not None,
         "enable_shell": settings.SHELL_ENABLED is True,
-        "enable_signal": settings.SIGNAL_CLI_ENABLED is True,
+        "enable_signal": settings.SIGNAL_CLI_SOCKET is not None,
         "enable_slack": settings.SLACK_ENABLED is True,
         "enable_slack_btn": settings.SLACK_CLIENT_ID is not None,
         "enable_sms": settings.TWILIO_AUTH is not None,
@@ -880,27 +868,25 @@ def verify_email(request, code, token):
 
 @csrf_exempt
 def unsubscribe_email(request, code, signed_token):
+    ctx = {}
+
     # Some email servers open links in emails to check for malicious content.
     # To work around this, on GET requests we serve a confirmation form.
     # If the signature is at least 5 minutes old, we also include JS code to
     # auto-submit the form.
-    ctx = {}
-    if ":" in signed_token:
-        signer = signing.TimestampSigner(salt="alerts")
-        # First, check the signature without looking at the timestamp:
-        try:
-            token = signer.unsign(signed_token)
-        except signing.BadSignature:
-            return render(request, "bad_link.html")
+    signer = signing.TimestampSigner(salt="alerts")
 
-        # Check if timestamp is older than 5 minutes:
-        try:
-            signer.unsign(signed_token, max_age=300)
-        except signing.SignatureExpired:
-            ctx["autosubmit"] = True
+    # First, check the signature without looking at the timestamp:
+    try:
+        token = signer.unsign(signed_token)
+    except signing.BadSignature:
+        return render(request, "bad_link.html")
 
-    else:
-        token = signed_token
+    # Then, check if timestamp is older than 5 minutes:
+    try:
+        signer.unsign(signed_token, max_age=300)
+    except signing.SignatureExpired:
+        ctx["autosubmit"] = True
 
     channel = get_object_or_404(Channel, code=code, kind="email")
     if channel.make_token() != token:
@@ -919,7 +905,7 @@ def send_test_notification(request, code):
     channel, rw = _get_channel_for_user(request, code)
 
     dummy = Check(name="TEST", status="down", project=channel.project)
-    dummy.last_ping = timezone.now() - td(days=1)
+    dummy.last_ping = now() - td(days=1)
     dummy.n_pings = 42
 
     if channel.kind == "webhook" and not channel.url_down:
@@ -935,7 +921,7 @@ def send_test_notification(request, code):
     error = channel.notify(dummy, is_test=True)
 
     if error:
-        messages.warning(request, "Could not send a test notification. %s" % error)
+        messages.warning(request, "Could not send a test notification. %s." % error)
     else:
         messages.success(request, "Test notification sent!")
 
@@ -953,82 +939,86 @@ def remove_channel(request, code):
 
 
 @login_required
-def add_email(request, code):
-    project = _get_rw_project_for_user(request, code)
+def email_form(request, channel=None, code=None):
+    """ Add email integration or edit an existing email integration. """
+
+    is_new = channel is None
+    if is_new:
+        project = _get_rw_project_for_user(request, code)
+        channel = Channel(project=project, kind="email")
 
     if request.method == "POST":
-        form = forms.AddEmailForm(request.POST)
+        form = forms.EmailForm(request.POST)
         if form.is_valid():
-            channel = Channel(project=project, kind="email")
-            channel.value = json.dumps(
-                {
-                    "value": form.cleaned_data["value"],
-                    "up": form.cleaned_data["up"],
-                    "down": form.cleaned_data["down"],
-                }
-            )
+            if channel.disabled or form.cleaned_data["value"] != channel.email_value:
+                channel.disabled = False
+
+                if not settings.EMAIL_USE_VERIFICATION:
+                    # In self-hosted setting, administator can set
+                    # EMAIL_USE_VERIFICATION=False to disable email verification
+                    channel.email_verified = True
+                elif form.cleaned_data["value"] == request.user.email:
+                    # If the user is adding *their own* address
+                    # we skip the verification step
+                    channel.email_verified = True
+                else:
+                    channel.email_verified = False
+
+            channel.value = form.get_value()
             channel.save()
 
-            channel.assign_all_checks()
+            if is_new:
+                channel.assign_all_checks()
 
-            is_own_email = form.cleaned_data["value"] == request.user.email
-            if is_own_email or not settings.EMAIL_USE_VERIFICATION:
-                # If user is subscribing *their own* address
-                # we can skip the verification step.
-
-                # Additionally, in self-hosted setting, administator has the
-                # option to disable the email verification step altogether.
-
-                channel.email_verified = True
-                channel.save()
-            else:
+            if not channel.email_verified:
                 channel.send_verify_link()
 
-            return redirect("hc-channels", project.code)
+            return redirect("hc-channels", channel.project.code)
+    elif is_new:
+        form = forms.EmailForm()
     else:
-        form = forms.AddEmailForm()
+        form = forms.EmailForm(
+            {
+                "value": channel.email_value,
+                "up": channel.email_notify_up,
+                "down": channel.email_notify_down,
+            }
+        )
 
     ctx = {
         "page": "channels",
-        "project": project,
+        "project": channel.project,
         "use_verification": settings.EMAIL_USE_VERIFICATION,
         "form": form,
+        "is_new": is_new,
     }
-    return render(request, "integrations/add_email.html", ctx)
+    return render(request, "integrations/email_form.html", ctx)
+
+
+@login_required
+def edit_channel(request, code):
+    channel = _get_rw_channel_for_user(request, code)
+    if channel.kind == "email":
+        return email_form(request, channel=channel)
+    if channel.kind == "webhook":
+        return webhook_form(request, channel=channel)
+    if channel.kind == "sms":
+        return sms_form(request, channel=channel)
+    if channel.kind == "signal":
+        return signal_form(request, channel=channel)
+    if channel.kind == "whatsapp":
+        return whatsapp_form(request, channel=channel)
+
+    return HttpResponseBadRequest()
 
 
 @require_setting("WEBHOOKS_ENABLED")
 @login_required
-def add_webhook(request, code):
-    project = _get_rw_project_for_user(request, code)
-
-    if request.method == "POST":
-        form = forms.WebhookForm(request.POST)
-        if form.is_valid():
-            channel = Channel(project=project, kind="webhook")
-            channel.name = form.cleaned_data["name"]
-            channel.value = form.get_value()
-            channel.save()
-
-            channel.assign_all_checks()
-            return redirect("hc-channels", project.code)
-
-    else:
-        form = forms.WebhookForm()
-
-    ctx = {
-        "page": "channels",
-        "project": project,
-        "form": form,
-    }
-    return render(request, "integrations/webhook_form.html", ctx)
-
-
-@login_required
-def edit_webhook(request, code):
-    channel = _get_rw_channel_for_user(request, code)
-    if channel.kind != "webhook":
-        return HttpResponseBadRequest()
+def webhook_form(request, channel=None, code=None):
+    is_new = channel is None
+    if is_new:
+        project = _get_rw_project_for_user(request, code)
+        channel = Channel(project=project, kind="webhook")
 
     if request.method == "POST":
         form = forms.WebhookForm(request.POST)
@@ -1036,8 +1026,14 @@ def edit_webhook(request, code):
             channel.name = form.cleaned_data["name"]
             channel.value = form.get_value()
             channel.save()
+
+            if is_new:
+                channel.assign_all_checks()
 
             return redirect("hc-channels", channel.project.code)
+
+    elif is_new:
+        form = forms.WebhookForm()
     else:
 
         def flatten(d):
@@ -1047,14 +1043,13 @@ def edit_webhook(request, code):
         doc["headers_down"] = flatten(doc["headers_down"])
         doc["headers_up"] = flatten(doc["headers_up"])
         doc["name"] = channel.name
-
         form = forms.WebhookForm(doc)
 
     ctx = {
         "page": "channels",
         "project": channel.project,
-        "channel": channel,
         "form": form,
+        "is_new": is_new,
     }
     return render(request, "integrations/webhook_form.html", ctx)
 
@@ -1557,6 +1552,12 @@ def add_zulip(request, code):
 def telegram_bot(request):
     try:
         doc = json.loads(request.body.decode())
+        if "channel_post" in doc:
+            # Telegram's "channel_post" key uses the same structure as "message".
+            # To keep the JSON schema and the view logic simple, if the payload
+            # contains "channel_post", copy it to "message", and proceed as usual.
+            doc["message"] = doc["channel_post"]
+
         jsonschema.validate(doc, telegram_callback)
     except ValueError:
         return HttpResponseBadRequest()
@@ -1627,28 +1628,42 @@ def add_telegram(request):
 
 @require_setting("TWILIO_AUTH")
 @login_required
-def add_sms(request, code):
-    project = _get_rw_project_for_user(request, code)
+def sms_form(request, channel=None, code=None):
+    is_new = channel is None
+    if is_new:
+        project = _get_rw_project_for_user(request, code)
+        channel = Channel(project=project, kind="sms")
+
     if request.method == "POST":
         form = forms.PhoneUpDownForm(request.POST)
         if form.is_valid():
-            channel = Channel(project=project, kind="sms")
             channel.name = form.cleaned_data["label"]
             channel.value = form.get_json()
             channel.save()
 
-            channel.assign_all_checks()
-            return redirect("hc-channels", project.code)
-    else:
+            if is_new:
+                channel.assign_all_checks()
+            return redirect("hc-channels", channel.project.code)
+    elif is_new:
         form = forms.PhoneUpDownForm(initial={"up": False})
+    else:
+        form = forms.PhoneUpDownForm(
+            {
+                "label": channel.name,
+                "phone": channel.phone_number,
+                "up": channel.sms_notify_up,
+                "down": channel.sms_notify_down,
+            }
+        )
 
     ctx = {
         "page": "channels",
-        "project": project,
+        "project": channel.project,
         "form": form,
-        "profile": project.owner_profile,
+        "profile": channel.project.owner_profile,
+        "is_new": is_new,
     }
-    return render(request, "integrations/add_sms.html", ctx)
+    return render(request, "integrations/sms_form.html", ctx)
 
 
 @require_setting("TWILIO_AUTH")
@@ -1679,54 +1694,81 @@ def add_call(request, code):
 
 @require_setting("TWILIO_USE_WHATSAPP")
 @login_required
-def add_whatsapp(request, code):
-    project = _get_rw_project_for_user(request, code)
+def whatsapp_form(request, channel=None, code=None):
+    is_new = channel is None
+    if is_new:
+        project = _get_rw_project_for_user(request, code)
+        channel = Channel(project=project, kind="whatsapp")
+
     if request.method == "POST":
         form = forms.PhoneUpDownForm(request.POST)
         if form.is_valid():
-            channel = Channel(project=project, kind="whatsapp")
             channel.name = form.cleaned_data["label"]
             channel.value = form.get_json()
             channel.save()
 
-            channel.assign_all_checks()
-            return redirect("hc-channels", project.code)
-    else:
+            if is_new:
+                channel.assign_all_checks()
+            return redirect("hc-channels", channel.project.code)
+    elif is_new:
         form = forms.PhoneUpDownForm()
+    else:
+        form = forms.PhoneUpDownForm(
+            {
+                "label": channel.name,
+                "phone": channel.phone_number,
+                "up": channel.whatsapp_notify_up,
+                "down": channel.whatsapp_notify_down,
+            }
+        )
 
     ctx = {
         "page": "channels",
-        "project": project,
+        "project": channel.project,
         "form": form,
-        "profile": project.owner_profile,
+        "profile": channel.project.owner_profile,
+        "is_new": is_new,
     }
-    return render(request, "integrations/add_whatsapp.html", ctx)
+    return render(request, "integrations/whatsapp_form.html", ctx)
 
 
-@require_setting("SIGNAL_CLI_ENABLED")
+@require_setting("SIGNAL_CLI_SOCKET")
 @login_required
-def add_signal(request, code):
-    project = _get_rw_project_for_user(request, code)
+def signal_form(request, channel=None, code=None):
+    is_new = channel is None
+    if is_new:
+        project = _get_rw_project_for_user(request, code)
+        channel = Channel(project=project, kind="signal")
+
     if request.method == "POST":
         form = forms.PhoneUpDownForm(request.POST)
         if form.is_valid():
-            channel = Channel(project=project, kind="signal")
             channel.name = form.cleaned_data["label"]
             channel.value = form.get_json()
             channel.save()
 
-            channel.assign_all_checks()
-            return redirect("hc-channels", project.code)
-    else:
+            if is_new:
+                channel.assign_all_checks()
+            return redirect("hc-channels", channel.project.code)
+    elif is_new:
         form = forms.PhoneUpDownForm()
+    else:
+        form = forms.PhoneUpDownForm(
+            {
+                "label": channel.name,
+                "phone": channel.phone_number,
+                "up": channel.signal_notify_up,
+                "down": channel.signal_notify_down,
+            }
+        )
 
     ctx = {
         "page": "channels",
-        "project": project,
+        "project": channel.project,
         "form": form,
-        "profile": project.owner_profile,
+        "is_new": is_new,
     }
-    return render(request, "integrations/add_signal.html", ctx)
+    return render(request, "integrations/signal_form.html", ctx)
 
 
 @require_setting("TRELLO_APP_KEY")
@@ -1869,7 +1911,11 @@ def add_msteams(request, code):
 @login_required
 def add_prometheus(request, code):
     project, rw = _get_project_for_user(request, code)
-    ctx = {"page": "channels", "project": project}
+    ctx = {
+        "page": "channels",
+        "project": project,
+        "site_scheme": urlparse(settings.SITE_ROOT).scheme,
+    }
     return render(request, "integrations/add_prometheus.html", ctx)
 
 
@@ -2016,5 +2062,109 @@ def add_linenotify_complete(request):
 
     return redirect("hc-channels", project.code)
 
+@require_setting("CONNECTWISEMANAGE_CLIENTID")
+@login_required
+def add_connectwisemanage(request, code):
+    project = _get_rw_project_for_user(request, code)
 
+    if request.method == "POST":
+        form = forms.AddConnectWiseManageFormComplete(request.POST)
+        if form.is_valid():
+            channel = Channel(project=project, kind="connectwisemanage")
+            ## Lookup HealthchecksUUID
+            print(channel.value)
+            customField = requests.get(f"{form.cleaned_data['url']}/v4_6_release/apis/3.0/system/userDefinedFields?conditions=caption='HealthchecksUUID'",
+                headers={
+                    'Authorization':'Basic '+base64.b64encode(
+                        bytes(f"{form.cleaned_data['company']}+{form.cleaned_data['public_key']}:{form.cleaned_data['private_key']}",encoding="utf-8")
+                        ).decode("utf-8"),
+                    'clientId':settings.CONNECTWISEMANAGE_CLIENTID,'content-type':'application/json'
+                }
+            )
+            customField.raise_for_status()
+            if len(customField.json()) != 1:
+                form.add_error(None,'No (or more than one) HealthchecksUUID Custom Field found in the specified ConnectWise company.')
+                ctx = {"page": "channels", "project": project, "form": form}
+                return render(request, "integrations/add_connectwisemanage.html", ctx)
+            form.cleaned_data['customFieldId'] = customField.json()[0]['id']
+            channel.value = json.dumps(form.cleaned_data)
+            channel.save()
+            channel.assign_all_checks()
+            return redirect("hc-channels", project.code)
+    else:
+        form = forms.AddConnectWiseManageFormComplete()
+
+    ctx = {"page": "channels", "project": project, "form": form}
+    return render(request, "integrations/add_connectwisemanage.html", ctx)
+
+
+@login_required
+@require_POST
+@csrf_exempt
+def add_connectwisemanage_board(request, code):
+    form = forms.AddConnectWiseManageFormBase(request.POST)
+    if form.is_valid():
+        try:
+            boards = requests.get(f"{form.cleaned_data['url']}/v4_6_release/apis/3.0/service/boards",
+                headers={
+                    'Authorization':'Basic '+base64.b64encode(
+                        bytes(f"{form.cleaned_data['company']}+{form.cleaned_data['public_key']}:{form.cleaned_data['private_key']}",encoding="utf-8")
+                        ).decode("utf-8"),
+                    'clientId':settings.CONNECTWISEMANAGE_CLIENTID,'content-type':'application/json'
+                }
+            )
+            boards.raise_for_status()
+            companies = requests.get(f"{form.cleaned_data['url']}/v4_6_release/apis/3.0/company/companies?pageSize=1000",
+                headers={
+                    'Authorization':'Basic '+base64.b64encode(
+                        bytes(f"{form.cleaned_data['company']}+{form.cleaned_data['public_key']}:{form.cleaned_data['private_key']}",encoding="utf-8")
+                        ).decode("utf-8"),
+                    'clientId':settings.CONNECTWISEMANAGE_CLIENTID,
+                    'content-type':'application/json'
+                }
+            )
+            return JsonResponse(
+                {'boards':dict(map(
+                lambda x: (x['id'],x['name']),
+                filter(lambda x: not x['inactiveFlag'],boards.json())
+                )),
+                'companies':dict(map(
+                    lambda x: (x['id'],x['name']),companies.json()))
+                }
+            )
+        except:
+            return HttpResponseServerError()
+    return HttpResponseBadRequest()
+
+@login_required
+@require_POST
+@csrf_exempt
+def add_connectwisemanage_boardstatus(request, code):
+    form = forms.AddConnectWiseManageFormComplete(request.POST)
+    if form.is_valid():
+        try:
+            statuses = requests.get(f"{form.cleaned_data['url']}/v4_6_release/apis/3.0/service/boards/{form.cleaned_data['board']}/statuses",
+                headers={
+                    'Authorization':'Basic '+base64.b64encode(
+                        bytes(f"{form.cleaned_data['company']}+{form.cleaned_data['public_key']}:{form.cleaned_data['private_key']}",encoding="utf-8")
+                        ).decode("utf-8"),
+                    'clientId':settings.CONNECTWISEMANAGE_CLIENTID,
+                    'content-type':'application/json'
+                }
+            )
+            statuses.raise_for_status()
+            return JsonResponse(
+                dict(sorted(dict(map(
+                lambda x: (x['id'],x['name']),
+                filter(lambda x: not x['inactive'],statuses.json())
+                )).items(),key=lambda a:a[1]))
+            )
+        except:
+            # import sys
+            # print(sys.exc_info())
+            return HttpResponseServerError()
+    if form.has_error('board','required'):
+        return JsonResponse({})
+    return HttpResponseBadRequest()
+    
 # Forks: add custom views after this line

@@ -21,17 +21,25 @@ from hc.api import schemas
 from hc.api.decorators import authorize, authorize_read, cors, validate_json
 from hc.api.forms import FlipsFiltersForm
 from hc.api.models import MAX_DELTA, Flip, Channel, Check, Notification, Ping
-from hc.lib.badges import check_signature, get_badge_svg
+from hc.lib.badges import check_signature, get_badge_svg, get_badge_url
 
 
 class BadChannelException(Exception):
-    pass
+    def __init__(self, message):
+        self.message = message
 
 
 @csrf_exempt
 @never_cache
-def ping(request, code, action="success", exitstatus=None):
-    check = get_object_or_404(Check, code=code)
+def ping(request, code, check=None, action="success", exitstatus=None):
+    if check is None:
+        try:
+            check = Check.objects.get(code=code)
+        except Check.DoesNotExist:
+            return HttpResponseNotFound("not found")
+
+    if exitstatus is not None and exitstatus > 255:
+        return HttpResponseBadRequest("invalid url format")
 
     headers = request.META
     remote_addr = headers.get("HTTP_X_FORWARDED_FOR", headers["REMOTE_ADDR"])
@@ -39,7 +47,7 @@ def ping(request, code, action="success", exitstatus=None):
     scheme = headers.get("HTTP_X_FORWARDED_PROTO", "http")
     method = headers["REQUEST_METHOD"]
     ua = headers.get("HTTP_USER_AGENT", "")
-    body = request.body.decode()
+    body = request.body.decode(errors="replace")
 
     if exitstatus is not None and exitstatus > 0:
         action = "fail"
@@ -52,6 +60,18 @@ def ping(request, code, action="success", exitstatus=None):
     response = HttpResponse("OK")
     response["Access-Control-Allow-Origin"] = "*"
     return response
+
+
+@csrf_exempt
+def ping_by_slug(request, ping_key, slug, action="success", exitstatus=None):
+    try:
+        check = Check.objects.get(slug=slug, project__ping_key=ping_key)
+    except Check.DoesNotExist:
+        return HttpResponseNotFound("not found")
+    except Check.MultipleObjectsReturned:
+        return HttpResponse("ambiguous slug", status=409)
+
+    return ping(request, check.code, check, action, exitstatus)
 
 
 def _lookup(project, spec):
@@ -107,7 +127,7 @@ def _update(check, spec):
         need_save = True
 
     if "name" in spec and check.name != spec["name"]:
-        check.name = spec["name"]
+        check.set_name_slug(spec["name"])
         need_save = True
 
     if "tags" in spec and check.tags != spec["tags"]:
@@ -159,7 +179,6 @@ def _update(check, spec):
         check.channel_set.set(new_channels)
 
 
-@validate_json()
 @authorize_read
 def get_checks(request):
     q = Check.objects.filter(project=request.project)
@@ -195,7 +214,7 @@ def create_check(request):
     try:
         _update(check, request.json)
     except BadChannelException as e:
-        return JsonResponse({"error": str(e)}, status=400)
+        return JsonResponse({"error": e.message}, status=400)
 
     return JsonResponse(check.to_dict(), status=201 if created else 200)
 
@@ -210,7 +229,7 @@ def checks(request):
 
 
 @cors("GET")
-@validate_json()
+@csrf_exempt
 @authorize
 def channels(request):
     q = Channel.objects.filter(project=request.project)
@@ -218,7 +237,6 @@ def channels(request):
     return JsonResponse({"channels": channels})
 
 
-@validate_json()
 @authorize_read
 def get_check(request, code):
     check = get_object_or_404(Check, code=code)
@@ -229,7 +247,6 @@ def get_check(request, code):
 
 @cors("GET")
 @csrf_exempt
-@validate_json()
 @authorize_read
 def get_check_by_unique_key(request, unique_key):
     checks = Check.objects.filter(project=request.project.id)
@@ -249,12 +266,11 @@ def update_check(request, code):
     try:
         _update(check, request.json)
     except BadChannelException as e:
-        return JsonResponse({"error": str(e)}, status=400)
+        return JsonResponse({"error": e.message}, status=400)
 
     return JsonResponse(check.to_dict())
 
 
-@validate_json()
 @authorize
 def delete_check(request, code):
     check = get_object_or_404(Check, code=code)
@@ -300,6 +316,7 @@ def pause(request, code):
 
 
 @cors("GET")
+@csrf_exempt
 @validate_json()
 @authorize
 def pings(request, code):
@@ -357,7 +374,6 @@ def flips(request, check):
 
 @cors("GET")
 @csrf_exempt
-@validate_json()
 @authorize_read
 def flips_by_uuid(request, code):
     check = get_object_or_404(Check, code=code)
@@ -366,7 +382,6 @@ def flips_by_uuid(request, code):
 
 @cors("GET")
 @csrf_exempt
-@validate_json()
 @authorize_read
 def flips_by_unique_key(request, unique_key):
     checks = Check.objects.filter(project=request.project.id)
@@ -374,6 +389,29 @@ def flips_by_unique_key(request, unique_key):
         if check.unique_key == unique_key:
             return flips(request, check)
     return HttpResponseNotFound()
+
+
+@cors("GET")
+@csrf_exempt
+@authorize_read
+def badges(request):
+    tags = set(["*"])
+    for check in Check.objects.filter(project=request.project):
+        tags.update(check.tags_list())
+
+    key = request.project.badge_key
+    badges = {}
+    for tag in tags:
+        badges[tag] = {
+            "svg": get_badge_url(key, tag),
+            "svg3": get_badge_url(key, tag, with_late=True),
+            "json": get_badge_url(key, tag, fmt="json"),
+            "json3": get_badge_url(key, tag, fmt="json", with_late=True),
+            "shields": get_badge_url(key, tag, fmt="shields"),
+            "shields3": get_badge_url(key, tag, fmt="shields", with_late=True),
+        }
+
+    return JsonResponse({"badges": badges})
 
 
 @never_cache
@@ -423,7 +461,9 @@ def badge(request, badge_key, signature, tag, fmt):
         elif status == "late":
             color = "important"
 
-        return JsonResponse({"label": label, "message": status, "color": color})
+        return JsonResponse(
+            {"schemaVersion": 1, "label": label, "message": status, "color": color}
+        )
 
     if fmt == "json":
         return JsonResponse(
@@ -447,12 +487,12 @@ def notification_status(request, code):
         # return HTTP 200 so the other party doesn't retry over and over again:
         return HttpResponse()
 
-    error, mark_not_verified = None, False
+    error, mark_disabled = None, False
 
-    # Look for "error" and "mark_not_verified" keys:
+    # Look for "error" and "mark_disabled" keys:
     if request.POST.get("error"):
         error = request.POST["error"][:200]
-        mark_not_verified = request.POST.get("mark_not_verified")
+        mark_disabled = request.POST.get("mark_disabled")
 
     # Handle "MessageStatus" key from Twilio
     if request.POST.get("MessageStatus") in ("failed", "undelivered"):
@@ -469,8 +509,8 @@ def notification_status(request, code):
 
         channel_q = Channel.objects.filter(id=notification.channel_id)
         channel_q.update(last_error=error)
-        if mark_not_verified:
-            channel_q.update(email_verified=False)
+        if mark_disabled:
+            channel_q.update(disabled=True)
 
     return HttpResponse()
 

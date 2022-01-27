@@ -67,6 +67,21 @@ span.loading {
     border-top: 0;
 }
 
+#my-keys .missing {
+    font-style: italic;
+    color: var(--text-muted);
+}
+
 .settings-bar {
     line-height: 34px;
+}
+
+.add-totp-step {
+    margin-top: 32px;
+}
+
+code.totp-secret {
+    display: block;
+    padding: 4px 0;
+    font-size: 18px;
 }

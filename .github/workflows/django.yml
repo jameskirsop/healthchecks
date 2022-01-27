@@ -13,7 +13,7 @@ jobs:
     strategy:
       matrix:
         db: [sqlite, postgres, mysql]
-        python-version: [3.6, 3.7, 3.8, 3.9]
+        python-version: ["3.8", "3.9", "3.10"]
         include:
           - db: postgres
             db_user: runner
@@ -48,7 +48,7 @@ jobs:
         DB_PASSWORD: ${{ matrix.db_password }}
         SECRET_KEY: dummy-key
       run: |
-        coverage run --omit=*/tests/* --source=hc manage.py test
+        coverage run --omit=*/tests/*,*/migrations/* --source=hc manage.py test
     - name: Coveralls
       if: matrix.db == 'postgres' && matrix.python-version == '3.8'
       run: coveralls --service=github

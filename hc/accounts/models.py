@@ -11,11 +11,16 @@ from django.core.signing import TimestampSigner
 from django.db import models
 from django.db.models import Count, Q
 from django.urls import reverse
-from django.utils import timezone
+from django.utils.timezone import now
 from fido2.ctap2 import AttestedCredentialData
 from hc.lib import emails
 from hc.lib.date import month_boundaries
-import pytz
+
+try:
+    from zoneinfo import ZoneInfo
+except ImportError:
+    from backports.zoneinfo import ZoneInfo
+
 
 NO_NAG = timedelta()
 NAG_PERIODS = (
@@ -73,6 +78,9 @@ class Profile(models.Model):
     last_active_date = models.DateTimeField(null=True, blank=True)
     tz = models.CharField(max_length=36, default="UTC")
     theme = models.CharField(max_length=10, null=True, blank=True)
+
+    totp = models.CharField(max_length=32, null=True, blank=True)
+    totp_created = models.DateTimeField(null=True, blank=True)
 
     objects = ProfileManager()
 
@@ -175,7 +183,7 @@ class Profile(models.Model):
         result = checks.aggregate(models.Max("last_ping"))
         last_ping = result["last_ping__max"]
 
-        six_months_ago = timezone.now() - timedelta(days=180)
+        six_months_ago = now() - timedelta(days=180)
         if last_ping is None or last_ping < six_months_ago:
             return False
 
@@ -207,7 +215,7 @@ class Profile(models.Model):
         ctx = {
             "checks": checks,
             "sort": self.sort,
-            "now": timezone.now(),
+            "now": now(),
             "unsub_link": unsub_url,
             "notifications_url": self.notifications_url(),
             "nag": nag,
@@ -226,7 +234,7 @@ class Profile(models.Model):
             return 0
 
         # If last sent date is not from this month, we've sent 0 this month.
-        if month(timezone.now()) > month(self.last_sms_date):
+        if month(now()) > month(self.last_sms_date):
             return 0
 
         return self.sms_sent
@@ -239,7 +247,7 @@ class Profile(models.Model):
             return False
 
         self.sms_sent = sent_this_month + 1
-        self.last_sms_date = timezone.now()
+        self.last_sms_date = now()
         self.save()
         return True
 
@@ -249,7 +257,7 @@ class Profile(models.Model):
             return 0
 
         # If last sent date is not from this month, we've made 0 calls this month.
-        if month(timezone.now()) > month(self.last_call_date):
+        if month(now()) > month(self.last_call_date):
             return 0
 
         return self.calls_sent
@@ -262,7 +270,7 @@ class Profile(models.Model):
             return False
 
         self.calls_sent = sent_this_month + 1
-        self.last_call_date = timezone.now()
+        self.last_call_date = now()
         self.save()
         return True
 
@@ -280,7 +288,7 @@ class Profile(models.Model):
     def update_next_nag_date(self):
         any_down = self.checks_from_all_projects().filter(status="down").exists()
         if any_down and self.next_nag_date is None and self.nag_period:
-            self.next_nag_date = timezone.now() + self.nag_period
+            self.next_nag_date = now() + self.nag_period
             self.save(update_fields=["next_nag_date"])
         elif not any_down and self.next_nag_date:
             self.next_nag_date = None
@@ -300,8 +308,7 @@ class Profile(models.Model):
         if self.reports == "off":
             return None
 
-        tz = pytz.timezone(self.tz)
-        dt = timezone.now().astimezone(tz)
+        dt = now().astimezone(ZoneInfo(self.tz))
         dt = dt.replace(hour=9, minute=0) + timedelta(minutes=random.randrange(0, 120))
 
         while True:
@@ -319,6 +326,8 @@ class Project(models.Model):
     api_key = models.CharField(max_length=128, blank=True, db_index=True)
     api_key_readonly = models.CharField(max_length=128, blank=True, db_index=True)
     badge_key = models.CharField(max_length=150, unique=True)
+    ping_key = models.CharField(max_length=128, blank=True, null=True, unique=True)
+    show_slugs = models.BooleanField(default=False)
 
     def __str__(self):
         return self.name or self.owner.email
@@ -333,14 +342,6 @@ class Project(models.Model):
     def num_checks_available(self):
         return self.owner_profile.num_checks_available()
 
-    def set_api_keys(self):
-        self.api_key = token_urlsafe(nbytes=24)
-        self.api_key_readonly = token_urlsafe(nbytes=24)
-        self.save()
-
-    def team(self):
-        return User.objects.filter(memberships__project=self).order_by("email")
-
     def invite_suggestions(self):
         q = User.objects.filter(memberships__project__owner_id=self.owner_id)
         q = q.exclude(memberships__project=self)
@@ -351,14 +352,14 @@ class Project(models.Model):
         used = q.distinct().count()
         return used < self.owner_profile.team_limit
 
-    def invite(self, user, rw):
+    def invite(self, user, role):
         if Member.objects.filter(user=user, project=self).exists():
             return False
 
         if self.owner_id == user.id:
             return False
 
-        Member.objects.create(user=user, project=self, rw=rw)
+        Member.objects.create(user=user, project=self, role=role)
         checks_url = reverse("hc-checks", args=[self.code])
         user.profile.send_instant_login_link(self, redirect_url=checks_url)
         return True
@@ -419,10 +420,15 @@ class Project(models.Model):
 
 
 class Member(models.Model):
+    class Role(models.TextChoices):
+        READONLY = "r", "Read-only"
+        REGULAR = "w", "Member"
+        MANAGER = "m", "Manager"
+
     user = models.ForeignKey(User, models.CASCADE, related_name="memberships")
     project = models.ForeignKey(Project, models.CASCADE)
     transfer_request_date = models.DateTimeField(null=True, blank=True)
-    rw = models.BooleanField(default=True)
+    role = models.CharField(max_length=1, default=Role.REGULAR, choices=Role.choices)
 
     class Meta:
         constraints = [
@@ -433,6 +439,10 @@ class Member(models.Model):
 
     def can_accept(self):
         return self.user.profile.can_accept(self.project)
+
+    @property
+    def is_rw(self):
+        return self.role in (Member.Role.REGULAR, Member.Role.MANAGER)
 
 
 class Credential(models.Model):

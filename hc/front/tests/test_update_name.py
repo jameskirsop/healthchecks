@@ -17,6 +17,7 @@ class UpdateNameTestCase(BaseTestCase):
 
         self.check.refresh_from_db()
         self.assertEqual(self.check.name, "Alice Was Here")
+        self.assertEqual(self.check.slug, "alice-was-here")
 
     def test_team_access_works(self):
         payload = {"name": "Bob Was Here"}
@@ -42,7 +43,7 @@ class UpdateNameTestCase(BaseTestCase):
         self.assertEqual(r.status_code, 404)
 
     def test_it_requires_rw_access(self):
-        self.bobs_membership.rw = False
+        self.bobs_membership.role = "r"
         self.bobs_membership.save()
 
         payload = {"name": "Charlie Sent This"}

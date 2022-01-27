@@ -26,12 +26,9 @@
             <th></th>
         </tr>
         {% for ch in channels %}
-        {% with n=ch.latest_notification %}
         <tr class="channel-row kind-{{ ch.kind }}">
             <td class="icon-cell">
-                <img src="{% static ch.icon_path %}"
-                class="icon"
-                alt="{{ ch.get_kind_display }} icon" />
+                <img src="{% static ch.icon_path %}" alt="{{ ch.get_kind_display }}" />
             </td>
             <td>
                 <div class="edit-name" data-toggle="modal" data-target="#name-{{ ch.code }}">
@@ -62,9 +59,11 @@
                         {% elif ch.kind == "telegram" %}
                             Telegram
                             {% if ch.telegram_type == "group" %}
-                                chat <span>{{ ch.telegram_name }}</span>
+                                group <span>{{ ch.telegram_name }}</span>
                             {% elif ch.telegram_type == "private" %}
                                 user <span>{{ ch.telegram_name }}</span>
+                            {% elif ch.telegram_type == "channel" %}
+                                channel <span>{{ ch.telegram_name }}</span>
                             {% endif %}
                         {% elif ch.kind == "sms" %}
                             SMS to <span>{{ ch.phone_number }}</span>
@@ -118,7 +117,9 @@
                 </div>
             </td>
             <td>
-                {% if ch.kind == "email" and not ch.email_verified %}
+                {% if ch.disabled %}
+                    <span class="label label-danger">Disabled</span>
+                {% elif ch.kind == "email" and not ch.email_verified %}
                     <span class="label label-default">Unconfirmed</span>
                 {% elif ch.kind == "hipchat" or ch.kind == "pagerteam" %}
                     Retired
@@ -127,13 +128,13 @@
                 {% endif %}
             </td>
             <td>
-                {% if n %}
-                    {% if n.error %}
-                    <span class="text-danger" data-toggle="tooltip" title="{{ n.error }}">
-                        <strong>Failed</strong>, {{ n.created|naturaltime }}
+                {% if ch.last_notify %}
+                    {% if ch.last_error %}
+                    <span class="text-danger" data-toggle="tooltip" title="{{ ch.last_error }}">
+                        <strong>Failed</strong>, {{ ch.last_notify|naturaltime }}
                     </span>
                     {% else %}
-                    Delivered, {{ n.created|naturaltime }}
+                    Delivered, {{ ch.last_notify|naturaltime }}
                     {% endif %}
                 {% else %}
                 Never
@@ -146,8 +147,10 @@
                 {% endif %}
             </td>
             <td class="actions">
-                {% if ch.kind == "webhook" and rw %}
-                <a class="btn btn-sm btn-default" href="{% url 'hc-edit-webhook' ch.code %}">Edit</a>
+                {% if ch.is_editable and rw %}
+                <a class="btn btn-sm btn-default" href="{% url 'hc-edit-channel' ch.code %}">
+                    {% if ch.kind == "email" and ch.disabled %}Fix&hellip;{% else %}Edit{% endif %}
+                </a>
                 {% endif %}
                 <form action="{% url 'hc-channel-test' ch.code %}" method="post">
                     {% csrf_token %}
@@ -169,11 +172,7 @@
                 </button>
                 {% endif %}
             </td>
-            <td>
-
-            </td>
         </tr>
-        {% endwith %}
         {% endfor %}
     </table>
     {% else %}
@@ -263,7 +262,7 @@
         {% if enable_matrix %}
         <li>
             <img src="{% static 'img/integrations/matrix.png' %}"
-                 class="icon" alt="Matrix icon" />
+                 class="icon matrix" alt="Matrix icon" />
 
             <h2>Matrix</h2>
             <p>Post notifications to a Matrix room.</p>
@@ -274,7 +273,7 @@
         {% if enable_mattermost %}
         <li>
             <img src="{% static 'img/integrations/mattermost.png' %}"
-                class="icon" alt="Mattermost icon" />
+                class="icon mattermost" alt="Mattermost icon" />
 
             <h2>Mattermost</h2>
             <p>High Trust Messaging for the Enterprise.</p>
@@ -469,6 +468,15 @@
         </li>
         {% endif %}
 
+        {% if enable_connectwisemanage %}
+        <li>
+            <img src="{% static 'img/integrations/connectwisemanage.png' %}" alt="ConnectWise Manage icon" class="icon">
+            <h2>Connectwise Manage</h2>
+            <p>ITSM Ticketing System.</p>
+            <a href="{% url 'hc-add-connectwisemanage' project.code %}" class="btn btn-primary">Add Integration</a>
+        </li>
+        {% endif %}
+
         <li class="link-to-github">
             <img src="{% static 'img/integrations/missing.png' %}"
                  class="icon" alt="Suggest New Integration" />
@@ -537,7 +545,7 @@
                 </div>
                 <div class="modal-body">
                     <div class="form-group">
-                        <label for="update-name-input" class="col-sm-2 control-label">
+                        <label class="col-sm-2 control-label">
                             Name
                         </label>
                         <div class="col-sm-10">
@@ -605,9 +613,8 @@
                 </div>
                 <div class="modal-footer">
                     {% if ch.kind == "webhook" %}
-                    <a class="btn btn-default pull-left" href="{% url 'hc-edit-webhook' ch.code %}">Edit Webhook Parameters&hellip;</a>
+                    <a class="btn btn-default pull-left" href="{% url 'hc-edit-channel' ch.code %}">Edit Webhook Parameters&hellip;</a>
                     {% endif %}
-
                     <button type="button" class="btn btn-default" data-dismiss="modal">Cancel</button>
                     <button type="submit" class="btn btn-primary">Save</button>
                 </div>
@@ -622,7 +629,7 @@
 
 {% block scripts %}
 {% compress js %}
-<script src="{% static 'js/jquery-2.1.4.min.js' %}"></script>
+<script src="{% static 'js/jquery-3.6.0.min.js' %}"></script>
 <script src="{% static 'js/bootstrap.min.js' %}"></script>
 <script src="{% static 'js/channels.js' %}"></script>
 {% endcompress %}

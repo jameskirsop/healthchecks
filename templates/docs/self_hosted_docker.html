@@ -3,11 +3,10 @@
 you can find a sample configuration for running the project with
 <a href="https://www.docker.com">Docker</a> and <a href="https://docs.docker.com/compose/">Docker Compose</a>.</p>
 <p><strong>Note: The Docker configuration is a recent addition, and, for the time being,
-should be considered as highly experimental</strong>.</p>
+should be considered experimental</strong>.</p>
 <p>Note: For the sake of simplicity, the sample configuration starts a single database
-node and a single web server node, both on the same host. It also does not handle SSL
-termination. If you plan to expose it to the public internet, make sure you put a
-SSL-terminating load balancer or reverse proxy in front of it.</p>
+node and a single web server node, both on the same host. It does not handle TLS
+termination.</p>
 <h2>Getting Started</h2>
 <ul>
 <li>Grab the Healthchecks source code
@@ -39,3 +38,17 @@ $ docker-compose up
   the credentials from the previous step.</p>
 </li>
 </ul>
+<h2>TLS Termination</h2>
+<p>If you plan to expose your Healthchecks instance to the public internet, make sure you
+put a TLS-terminating reverse proxy in front of it.</p>
+<p><strong>Important:</strong> This Dockerfile uses UWSGI, which relies on the <a href="https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/X-Forwarded-Proto">X-Forwarded-Proto</a>
+header to determine if a request is secure or not. Make sure your TLS-terminating
+reverse proxy:</p>
+<ul>
+<li>Discards the X-Forwarded-Proto header sent by the end user.</li>
+<li>Sets the X-Forwarded-Proto header value to match the protocol of the original request
+  ("http" or "https").</li>
+</ul>
+<p>For example, in NGINX you can use the <code>$scheme</code> variable like so:</p>
+<div class="highlight"><pre><span></span><code>proxy_set_header X-Forwarded-Proto $scheme;
+</code></pre></div>

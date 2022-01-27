@@ -1,6 +1,6 @@
 import base64
 from datetime import timedelta as td
-from secrets import token_bytes
+from secrets import token_bytes, token_urlsafe
 from urllib.parse import urlparse
 import time
 import uuid
@@ -30,6 +30,9 @@ from hc.accounts.decorators import require_sudo_mode
 from hc.accounts.models import Credential, Profile, Project, Member
 from hc.api.models import Channel, Check, TokenBucket
 from hc.payments.models import Subscription
+import pyotp
+import segno
+
 
 POST_LOGIN_ROUTES = (
     "hc-checks",
@@ -51,6 +54,10 @@ def _allow_redirect(redirect_url):
         return False
 
     parsed = urlparse(redirect_url)
+    if parsed.netloc:
+        # Allow redirects only to relative URLs
+        return False
+
     try:
         match = resolve(parsed.path)
     except Resolver404:
@@ -72,7 +79,7 @@ def _make_user(email, tz=None, with_project=True):
         project.save()
 
         check = Check(project=project)
-        check.name = "My First Check"
+        check.set_name_slug("My First Check")
         check.save()
 
         channel = Channel(project=project)
@@ -107,7 +114,9 @@ def _redirect_after_login(request):
 
 
 def _check_2fa(request, user):
-    if user.credentials.exists():
+    have_keys = user.credentials.exists()
+    profile = Profile.objects.for_user(user)
+    if have_keys or profile.totp:
         # We have verified user's password or token, and now must
         # verify their security key. We store the following in user's session:
         # - user.id, to look up the user in the login_webauthn view
@@ -115,7 +124,11 @@ def _check_2fa(request, user):
         # - timestamp, to limit the max time between the auth steps
         request.session["2fa_user"] = [user.id, user.email, int(time.time())]
 
-        path = reverse("hc-login-webauthn")
+        if have_keys:
+            path = reverse("hc-login-webauthn")
+        else:
+            path = reverse("hc-login-totp")
+
         redirect_url = request.GET.get("next")
         if _allow_redirect(redirect_url):
             path += "?next=%s" % redirect_url
@@ -124,6 +137,13 @@ def _check_2fa(request, user):
 
     auth_login(request, user)
     return _redirect_after_login(request)
+
+
+def _new_key(nbytes=24):
+    while True:
+        candidate = token_urlsafe(nbytes)
+        if candidate[0] not in "-_" and candidate[-1] not in "-_":
+            return candidate
 
 
 def login(request):
@@ -151,6 +171,9 @@ def login(request):
                 # it needs to do the extra POST step.
                 response.set_cookie("auto-login", "1", max_age=300, httponly=True)
                 return response
+
+    if request.user.is_authenticated:
+        return _redirect_after_login(request)
 
     bad_link = request.session.pop("bad_link", None)
     ctx = {
@@ -234,14 +257,16 @@ def profile(request):
         "2fa_status": "default",
         "added_credential_name": request.session.pop("added_credential_name", ""),
         "removed_credential_name": request.session.pop("removed_credential_name", ""),
+        "enabled_totp": request.session.pop("enabled_totp", False),
+        "disabled_totp": request.session.pop("disabled_totp", False),
         "credentials": list(request.user.credentials.order_by("id")),
-        "use_2fa": settings.RP_ID,
+        "use_webauthn": settings.RP_ID,
     }
 
-    if ctx["added_credential_name"]:
+    if ctx["added_credential_name"] or ctx["enabled_totp"]:
         ctx["2fa_status"] = "success"
 
-    if ctx["removed_credential_name"]:
+    if ctx["removed_credential_name"] or ctx["disabled_totp"]:
         ctx["2fa_status"] = "info"
 
     if request.session.pop("changed_password", False):
@@ -284,42 +309,60 @@ def project(request, code):
     is_owner = project.owner_id == request.user.id
 
     if request.user.is_superuser or is_owner:
+        is_manager = True
         rw = True
     else:
         membership = get_object_or_404(Member, project=project, user=request.user)
-        rw = membership.rw
+        is_manager = membership.role == Member.Role.MANAGER
+        rw = membership.is_rw
 
     ctx = {
         "page": "project",
         "rw": rw,
         "project": project,
         "is_owner": is_owner,
+        "is_manager": is_manager,
         "show_api_keys": "show_api_keys" in request.GET,
         "enable_prometheus": settings.PROMETHEUS_ENABLED is True,
     }
 
     if request.method == "POST":
-        if not rw:
-            return HttpResponseForbidden()
+        if "create_key" in request.POST:
+            if not rw:
+                return HttpResponseForbidden()
 
-        if "create_api_keys" in request.POST:
-            project.set_api_keys()
+            if request.POST["create_key"] == "api_key":
+                project.api_key = _new_key(24)
+            elif request.POST["create_key"] == "api_key_readonly":
+                project.api_key_readonly = _new_key(24)
+            elif request.POST["create_key"] == "ping_key":
+                project.ping_key = _new_key(16)
             project.save()
 
-            ctx["show_api_keys"] = True
-            ctx["api_keys_created"] = True
+            ctx["key_created"] = True
             ctx["api_status"] = "success"
-        elif "revoke_api_keys" in request.POST:
-            project.api_key = ""
-            project.api_key_readonly = ""
+            ctx["show_keys"] = True
+        elif "revoke_key" in request.POST:
+            if not rw:
+                return HttpResponseForbidden()
+
+            if request.POST["revoke_key"] == "api_key":
+                project.api_key = ""
+            elif request.POST["revoke_key"] == "api_key_readonly":
+                project.api_key_readonly = ""
+            elif request.POST["revoke_key"] == "ping_key":
+                project.ping_key = None
             project.save()
 
-            ctx["api_keys_revoked"] = True
+            ctx["key_revoked"] = True
             ctx["api_status"] = "info"
-        elif "show_api_keys" in request.POST:
-            ctx["show_api_keys"] = True
+        elif "show_keys" in request.POST:
+            if not rw:
+                return HttpResponseForbidden()
+
+            ctx["show_keys"] = True
         elif "invite_team_member" in request.POST:
-            if not is_owner:
+            if not is_manager:
                 return HttpResponseForbidden()
 
             form = forms.InviteTeamMemberForm(request.POST)
@@ -341,7 +384,7 @@ def project(request, code):
                 except User.DoesNotExist:
                     user = _make_user(email, with_project=False)
 
-                if project.invite(user, rw=form.cleaned_data["rw"]):
+                if project.invite(user, role=form.cleaned_data["role"]):
                     ctx["team_member_invited"] = email
                     ctx["team_status"] = "success"
                 else:
@@ -349,7 +392,7 @@ def project(request, code):
                     ctx["team_status"] = "info"
 
         elif "remove_team_member" in request.POST:
-            if not is_owner:
+            if not is_manager:
                 return HttpResponseForbidden()
 
             form = forms.RemoveTeamMemberForm(request.POST)
@@ -361,11 +404,17 @@ def project(request, code):
                 if farewell_user is None:
                     return HttpResponseBadRequest()
 
+                if farewell_user == request.user:
+                    return HttpResponseBadRequest()
+
                 Member.objects.filter(project=project, user=farewell_user).delete()
 
                 ctx["team_member_removed"] = form.cleaned_data["email"]
                 ctx["team_status"] = "info"
         elif "set_project_name" in request.POST:
+            if not rw:
+                return HttpResponseForbidden()
+
             form = forms.ProjectNameForm(request.POST)
             if form.is_valid():
                 project.name = form.cleaned_data["name"]
@@ -421,6 +470,9 @@ def project(request, code):
                 # 1. Reuse the existing membership, and change its user
                 tr.user = project.owner
                 tr.transfer_request_date = None
+                # The previous owner becomes a regular member
+                # (not readonly, not manager):
+                tr.role = Member.Role.REGULAR
                 tr.save()
 
                 # 2. Change project's owner
@@ -428,6 +480,7 @@ def project(request, code):
                 project.save()
 
             ctx["is_owner"] = True
+            ctx["is_manager"] = True
             messages.success(request, "You are now the owner of this project!")
 
         elif "reject_transfer" in request.POST:
@@ -438,6 +491,8 @@ def project(request, code):
             tr.transfer_request_date = None
             tr.save()
 
+    q = project.member_set.select_related("user").order_by("user__email")
+    ctx["memberships"] = list(q)
     return render(request, "accounts/project.html", ctx)
 
 
@@ -524,7 +579,6 @@ def unsubscribe_reports(request, signed_username):
     # If the signature is more than 5 minutes old, we also include JS code to
     # auto-submit the form.
 
-    ctx = {}
     signer = signing.TimestampSigner(salt="reports")
     # First, check the signature without looking at the timestamp:
     try:
@@ -532,16 +586,25 @@ def unsubscribe_reports(request, signed_username):
     except signing.BadSignature:
         return render(request, "bad_link.html")
 
-    # Check if timestamp is older than 5 minutes:
     try:
-        username = signer.unsign(signed_username, max_age=300)
-    except signing.SignatureExpired:
-        ctx["autosubmit"] = True
+        user = User.objects.get(username=username)
+    except User.DoesNotExist:
+        # This is likely an old unsubscribe link, and the user account has already
+        # been deleted. Show the "Unsubscribed!" page nevertheless.
+        return render(request, "accounts/unsubscribed.html")
 
     if request.method != "POST":
+        # Unsign again, now with max_age set,
+        # to see if the timestamp is older than 5 minutes
+        try:
+            autosubmit = False
+            username = signer.unsign(signed_username, max_age=300)
+        except signing.SignatureExpired:
+            autosubmit = True
+
+        ctx = {"autosubmit": autosubmit}
         return render(request, "accounts/unsubscribe_submit.html", ctx)
 
-    user = User.objects.get(username=username)
     profile = Profile.objects.for_user(user)
     profile.reports = "off"
     profile.next_report_date = None
@@ -568,7 +631,7 @@ def close(request):
             user.delete()
 
             request.session.flush()
-            return redirect("hc-index")
+            return redirect("hc-login")
 
     ctx = {}
     if "confirmation" in request.POST:
@@ -608,12 +671,12 @@ def _get_credential_data(request, form):
 
 @login_required
 @require_sudo_mode
-def add_credential(request):
+def add_webauthn(request):
     if not settings.RP_ID:
         return HttpResponse(status=404)
 
     if request.method == "POST":
-        form = forms.AddCredentialForm(request.POST)
+        form = forms.AddWebAuthnForm(request.POST)
         if not form.is_valid():
             return HttpResponseBadRequest()
 
@@ -657,6 +720,55 @@ def add_credential(request):
 
 @login_required
 @require_sudo_mode
+def add_totp(request):
+    if request.profile.totp:
+        # TOTP is already configured, refuse to continue
+        return HttpResponseBadRequest()
+
+    if "totp_secret" not in request.session:
+        request.session["totp_secret"] = pyotp.random_base32()
+
+    totp = pyotp.totp.TOTP(request.session["totp_secret"])
+
+    if request.method == "POST":
+        form = forms.TotpForm(totp, request.POST)
+        if form.is_valid():
+            request.profile.totp = request.session["totp_secret"]
+            request.profile.totp_created = now()
+            request.profile.save()
+
+            request.session["enabled_totp"] = True
+            request.session.pop("totp_secret")
+            return redirect("hc-profile")
+    else:
+        form = forms.TotpForm(totp)
+
+    uri = totp.provisioning_uri(name=request.user.email, issuer_name=settings.SITE_NAME)
+    qr_data_uri = segno.make(uri).png_data_uri(scale=8)
+    ctx = {
+        "form": form,
+        "qr_data_uri": qr_data_uri,
+        "secret": request.session["totp_secret"],
+    }
+    return render(request, "accounts/add_totp.html", ctx)
+
+
+@login_required
+@require_sudo_mode
+def remove_totp(request):
+    if request.method == "POST" and "disable_totp" in request.POST:
+        request.profile.totp = None
+        request.profile.totp_created = None
+        request.profile.save()
+        request.session["disabled_totp"] = True
+        return redirect("hc-profile")
+
+    ctx = {"is_last": not request.user.credentials.exists()}
+    return render(request, "accounts/remove_totp.html", ctx)
+
+
+@login_required
+@require_sudo_mode
 def remove_credential(request, code):
     if not settings.RP_ID:
         return HttpResponse(status=404)
@@ -671,7 +783,12 @@ def remove_credential(request, code):
         credential.delete()
         return redirect("hc-profile")
 
-    ctx = {"credential": credential, "is_last": request.user.credentials.count() == 1}
+    if request.profile.totp:
+        is_last = False
+    else:
+        is_last = request.user.credentials.count() == 1
+
+    ctx = {"credential": credential, "is_last": is_last}
     return render(request, "accounts/remove_credential.html", ctx)
 
 
@@ -738,8 +855,62 @@ def login_webauthn(request):
     options, state = FIDO2_SERVER.authenticate_begin(credentials)
     request.session["state"] = state
 
-    ctx = {"options": base64.b64encode(cbor.encode(options)).decode()}
+    totp_url = None
+    if user.profile.totp:
+        totp_url = reverse("hc-login-totp")
+
+        redirect_url = request.GET.get("next")
+        if _allow_redirect(redirect_url):
+            totp_url += "?next=%s" % redirect_url
+
+    ctx = {
+        "options": base64.b64encode(cbor.encode(options)).decode(),
+        "totp_url": totp_url,
+    }
     return render(request, "accounts/login_webauthn.html", ctx)
+
+
+def login_totp(request):
+    # Expect an unauthenticated user
+    if request.user.is_authenticated:
+        return HttpResponseBadRequest()
+
+    if "2fa_user" not in request.session:
+        return HttpResponseBadRequest()
+
+    user_id, email, timestamp = request.session["2fa_user"]
+    if timestamp + 300 < time.time():
+        return redirect("hc-login")
+
+    try:
+        user = User.objects.get(id=user_id, email=email)
+    except User.DoesNotExist:
+        return HttpResponseBadRequest()
+
+    if not user.profile.totp:
+        return HttpResponseBadRequest()
+
+    totp = pyotp.totp.TOTP(user.profile.totp)
+    if request.method == "POST":
+        # To guard against brute-forcing TOTP codes, we allow
+        # 96 attempts per user per 24h.
+        if not TokenBucket.authorize_totp_attempt(user):
+            return render(request, "try_later.html")
+
+        form = forms.TotpForm(totp, request.POST)
+        if form.is_valid():
+            # We blacklist an used TOTP code for 90 seconds,
+            # so an attacker cannot reuse a stolen code.
+            if not TokenBucket.authorize_totp_code(user, form.cleaned_data["code"]):
+                return render(request, "try_later.html")
+
+            request.session.pop("2fa_user")
+            auth_login(request, user, "hc.accounts.backends.EmailBackend")
+            return _redirect_after_login(request)
+    else:
+        form = forms.TotpForm(totp)
+
+    return render(request, "accounts/login_totp.html", {"form": form})
 
 
 @login_required
