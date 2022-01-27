@@ -10,7 +10,49 @@ from hc.api.models import Channel, Check, Notification, TokenBucket
 from hc.test import BaseTestCase
 
 
-@override_settings(SIGNAL_CLI_ENABLED=True)
+class MockSocket(object):
+    def __init__(self, response_tmpl, side_effect=None):
+        self.response_tmpl = response_tmpl
+        self.side_effect = side_effect
+        self.req = None
+        self.outbox = b""
+
+    def settimeout(self, seconds):
+        pass
+
+    def connect(self, socket_path):
+        pass
+
+    def shutdown(self, flags):
+        pass
+
+    def sendall(self, data):
+        if self.side_effect:
+            raise self.side_effect
+
+        self.req = json.loads(data.decode())
+        self.response_tmpl["id"] = self.req["id"]
+
+        message = json.dumps(self.response_tmpl) + "\n"
+        self.outbox += message.encode()
+
+    def recv(self, nbytes):
+        head, self.outbox = self.outbox[0:1], self.outbox[1:]
+        return head
+
+
+def setup_mock(socket, response_tmpl, side_effect=None):
+    # A mock of socket.socket object
+    socketobj = MockSocket(response_tmpl, side_effect)
+
+    # The transport uses socket.socket() as a context manager,
+    # so we replace the __enter__ method:
+    socket.return_value.__enter__.return_value = socketobj
+
+    return socketobj
+
+
+@override_settings(SIGNAL_CLI_SOCKET="/tmp/socket")
 class NotifySignalTestCase(BaseTestCase):
     def setUp(self):
         super().setUp()
@@ -28,21 +70,25 @@ class NotifySignalTestCase(BaseTestCase):
         self.channel.save()
         self.channel.checks.add(self.check)
 
-    @patch("hc.api.transports.dbus")
-    def test_it_works(self, mock_bus):
+    @patch("hc.api.transports.socket.socket")
+    def test_it_works(self, socket):
+        socketobj = setup_mock(socket, {})
+
         self.channel.notify(self.check)
 
         n = Notification.objects.get()
         self.assertEqual(n.error, "")
 
-        args, kwargs = mock_bus.SystemBus.return_value.call_blocking.call_args
-        message, attachments, recipients = args[-1]
+        params = socketobj.req["params"]
+        self.assertIn("is DOWN", params["message"])
+        self.assertIn("+123456789", params["recipient"])
 
-        self.assertIn("is DOWN", message)
-        self.assertEqual(recipients, ["+123456789"])
+        # Only one check in the project, so there should be no note about
+        # other checks:
+        self.assertNotIn("All the other checks are up.", params["message"])
 
-    @patch("hc.api.transports.dbus")
-    def test_it_obeys_down_flag(self, mock_bus):
+    @patch("hc.api.transports.socket.socket")
+    def test_it_obeys_down_flag(self, socket):
         payload = {"value": "+123456789", "up": True, "down": False}
         self.channel.value = json.dumps(payload)
         self.channel.save()
@@ -52,39 +98,129 @@ class NotifySignalTestCase(BaseTestCase):
         # This channel should not notify on "down" events:
         self.assertEqual(Notification.objects.count(), 0)
 
-        self.assertFalse(mock_bus.SystemBus.called)
+        self.assertFalse(socket.called)
 
-    @patch("hc.api.transports.dbus")
-    def test_it_requires_signal_cli_enabled(self, mock_bus):
-        with override_settings(SIGNAL_CLI_ENABLED=False):
+    @patch("hc.api.transports.socket.socket")
+    def test_it_requires_signal_cli_socket(self, socket):
+        with override_settings(SIGNAL_CLI_SOCKET=None):
             self.channel.notify(self.check)
 
         n = Notification.objects.get()
         self.assertEqual(n.error, "Signal notifications are not enabled")
 
-        self.assertFalse(mock_bus.SystemBus.called)
+        self.assertFalse(socket.called)
 
-    @patch("hc.api.transports.dbus")
-    def test_it_does_not_escape_special_characters(self, mock_bus):
+    @patch("hc.api.transports.socket.socket")
+    def test_it_does_not_escape_special_characters(self, socket):
+        socketobj = setup_mock(socket, {})
+
         self.check.name = "Foo & Bar"
         self.check.save()
 
         self.channel.notify(self.check)
 
-        args, kwargs = mock_bus.SystemBus.return_value.call_blocking.call_args
-        message, attachments, recipients = args[-1]
-        self.assertIn("Foo & Bar", message)
+        self.assertIn("Foo & Bar", socketobj.req["params"]["message"])
 
     @override_settings(SECRET_KEY="test-secret")
-    @patch("hc.api.transports.dbus")
-    def test_it_obeys_rate_limit(self, mock_bus):
+    @patch("hc.api.transports.socket.socket")
+    def test_it_obeys_rate_limit(self, socket):
         # "2862..." is sha1("+123456789test-secret")
         obj = TokenBucket(value="signal-2862991ccaa15c8856e7ee0abaf3448fb3c292e0")
         obj.tokens = 0
         obj.save()
 
         self.channel.notify(self.check)
-        n = Notification.objects.first()
+        n = Notification.objects.get()
         self.assertEqual(n.error, "Rate limit exceeded")
 
-        self.assertFalse(mock_bus.SysemBus.called)
+        self.assertFalse(socket.called)
+
+    @patch("hc.api.transports.socket.socket")
+    def test_it_shows_all_other_checks_up_note(self, socket):
+        socketobj = setup_mock(socket, {})
+
+        other = Check(project=self.project)
+        other.name = "Foobar"
+        other.status = "up"
+        other.last_ping = now() - td(minutes=61)
+        other.save()
+
+        self.channel.notify(self.check)
+
+        message = socketobj.req["params"]["message"]
+        self.assertIn("All the other checks are up.", message)
+
+    @patch("hc.api.transports.socket.socket")
+    def test_it_lists_other_down_checks(self, socket):
+        socketobj = setup_mock(socket, {})
+
+        other = Check(project=self.project)
+        other.name = "Foobar"
+        other.status = "down"
+        other.last_ping = now() - td(minutes=61)
+        other.save()
+
+        self.channel.notify(self.check)
+
+        message = socketobj.req["params"]["message"]
+        self.assertIn("The following checks are also down", message)
+        self.assertIn("Foobar", message)
+
+    @patch("hc.api.transports.socket.socket")
+    def test_it_does_not_show_more_than_10_other_checks(self, socket):
+        socketobj = setup_mock(socket, {})
+
+        for i in range(0, 11):
+            other = Check(project=self.project)
+            other.name = f"Foobar #{i}"
+            other.status = "down"
+            other.last_ping = now() - td(minutes=61)
+            other.save()
+
+        self.channel.notify(self.check)
+
+        message = socketobj.req["params"]["message"]
+        self.assertNotIn("Foobar", message)
+        self.assertIn("11 other checks are also down.", message)
+
+    @patch("hc.api.transports.socket.socket")
+    def test_it_handles_unregistered_user(self, socket):
+        setup_mock(socket, {"error": {"message": "UnregisteredUserException"}})
+
+        self.channel.notify(self.check)
+
+        n = Notification.objects.get()
+        self.assertEqual(n.error, "Recipient not found")
+
+    @patch("hc.api.transports.socket.socket")
+    def test_it_handles_error_code(self, socket):
+        setup_mock(socket, {"error": {"code": 123}})
+
+        self.channel.notify(self.check)
+
+        n = Notification.objects.get()
+        self.assertEqual(n.error, "signal-cli call failed (123)")
+
+    @patch("hc.api.transports.socket.socket")
+    def test_it_handles_oserror(self, socket):
+        setup_mock(socket, {}, side_effect=OSError("oops"))
+
+        self.channel.notify(self.check)
+
+        n = Notification.objects.get()
+        self.assertEqual(n.error, "signal-cli call failed (oops)")
+
+    @patch("hc.api.transports.socket.socket")
+    def test_it_checks_jsonrpc_id(self, socket):
+        socketobj = setup_mock(socket, {})
+        # Add a message with an unexpected id in the outbox.
+        # The socket reader should skip over it.
+        socketobj.outbox += b'{"id": "surprise"}\n'
+
+        self.channel.notify(self.check)
+
+        n = Notification.objects.get()
+        self.assertEqual(n.error, "")
+
+        # outbox should be empty now
+        self.assertEqual(socketobj.outbox, b"")

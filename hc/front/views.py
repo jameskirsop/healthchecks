@@ -28,7 +28,7 @@ from django.http import (
 from django.shortcuts import get_object_or_404, redirect, render
 from django.template.loader import get_template, render_to_string
 from django.urls import reverse
-from django.utils import timezone
+from django.utils.timezone import now
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_POST
 from hc.accounts.models import Project, Member
@@ -50,13 +50,16 @@ from hc.front.templatetags.hc_extras import (
     down_title,
     sortchecks,
     site_hostname,
-    site_scheme,
 )
 from hc.lib import jsonschema
 from hc.lib.badges import get_badge_url
-import pytz
-from pytz.exceptions import UnknownTimeZoneError
+from hc.lib.tz import all_timezones
 import requests
+
+try:
+    from zoneinfo import ZoneInfo
+except ImportError:
+    from backports.zoneinfo import ZoneInfo
 
 
 VALID_SORT_VALUES = ("name", "-name", "last_ping", "-last_ping", "created")
@@ -163,9 +166,8 @@ def _get_rw_project_for_user(request, project_code):
 def _refresh_last_active_date(profile):
     """ Update last_active_date if it is more than a day old. """
 
-    now = timezone.now()
-    if profile.last_active_date is None or (now - profile.last_active_date).days > 0:
-        profile.last_active_date = now
+    if profile.last_active_date is None or (now() - profile.last_active_date).days > 0:
+        profile.last_active_date = now()
         profile.save()
 
 
@@ -237,7 +239,7 @@ def my_checks(request, code):
         "num_down": num_down,
         "tags": pairs,
         "ping_endpoint": settings.PING_ENDPOINT,
-        "timezones": pytz.all_timezones,
+        "timezones": all_timezones,
         "project": project,
         "num_available": project.num_checks_available(),
         "sort": request.profile.sort,
@@ -331,7 +333,8 @@ def serve_doc(request, doc="introduction"):
     if not os.path.exists(path):
         raise Http404("not found")
 
-    content = open(path, "r", encoding="utf-8").read()
+    with open(path, "r", encoding="utf-8") as f:
+        content = f.read()
 
     if not doc.startswith("self_hosted"):
         replaces = {
@@ -340,7 +343,7 @@ def serve_doc(request, doc="introduction"):
             "SITE_NAME": settings.SITE_NAME,
             "SITE_ROOT": settings.SITE_ROOT,
             "SITE_HOSTNAME": site_hostname(),
-            "SITE_SCHEME": site_scheme(),
+            "SITE_SCHEME": urlparse(settings.SITE_ROOT).scheme,
             "PING_ENDPOINT": settings.PING_ENDPOINT,
             "PING_URL": settings.PING_ENDPOINT + "your-uuid-here",
             "IMG_URL": os.path.join(settings.STATIC_URL, "img/docs"),
@@ -438,7 +441,7 @@ def update_timeout(request, code):
         check.grace = td(minutes=form.cleaned_data["grace"])
 
     check.alert_after = check.going_down_after()
-    if check.status == "up" and check.alert_after < timezone.now():
+    if check.status == "up" and check.alert_after < now():
         # Checks can flip from "up" to "down" state as a result of changing check's
         # schedule.  We don't want to send notifications when changing schedule
         # interactively in the web UI. So we update the `alert_after` and `status`
@@ -461,16 +464,15 @@ def cron_preview(request):
     tz = request.POST.get("tz")
     ctx = {"tz": tz, "dates": []}
 
-    try:
-        zone = pytz.timezone(tz)
-        now_local = timezone.localtime(timezone.now(), zone)
+    if tz not in all_timezones:
+        ctx["bad_tz"] = True
+        return render(request, "front/cron_preview.html", ctx)
 
+    now_local = now().astimezone(ZoneInfo(tz))
+    try:
         it = CronSim(schedule, now_local)
         for i in range(0, 6):
             ctx["dates"].append(next(it))
-
-    except UnknownTimeZoneError:
-        ctx["bad_tz"] = True
     except CronSimError:
         ctx["bad_schedule"] = True
 
@@ -626,7 +628,7 @@ def details(request, code):
         "rw": rw,
         "channels": channels,
         "enabled_channels": list(check.channel_set.all()),
-        "timezones": pytz.all_timezones,
+        "timezones": all_timezones,
         "downtimes": check.downtimes(months=3),
         "is_new": "new" in request.GET,
         "is_copied": "copied" in request.GET,
@@ -812,7 +814,7 @@ def channels(request, code):
         "enable_pushbullet": settings.PUSHBULLET_CLIENT_ID is not None,
         "enable_pushover": settings.PUSHOVER_API_TOKEN is not None,
         "enable_shell": settings.SHELL_ENABLED is True,
-        "enable_signal": settings.SIGNAL_CLI_ENABLED is True,
+        "enable_signal": settings.SIGNAL_CLI_SOCKET is not None,
         "enable_slack": settings.SLACK_ENABLED is True,
         "enable_slack_btn": settings.SLACK_CLIENT_ID is not None,
         "enable_sms": settings.TWILIO_AUTH is not None,
@@ -903,7 +905,7 @@ def send_test_notification(request, code):
     channel, rw = _get_channel_for_user(request, code)
 
     dummy = Check(name="TEST", status="down", project=channel.project)
-    dummy.last_ping = timezone.now() - td(days=1)
+    dummy.last_ping = now() - td(days=1)
     dummy.n_pings = 42
 
     if channel.kind == "webhook" and not channel.url_down:
@@ -919,7 +921,7 @@ def send_test_notification(request, code):
     error = channel.notify(dummy, is_test=True)
 
     if error:
-        messages.warning(request, "Could not send a test notification. %s" % error)
+        messages.warning(request, "Could not send a test notification. %s." % error)
     else:
         messages.success(request, "Test notification sent!")
 
@@ -948,7 +950,9 @@ def email_form(request, channel=None, code=None):
     if request.method == "POST":
         form = forms.EmailForm(request.POST)
         if form.is_valid():
-            if form.cleaned_data["value"] != channel.email_value:
+            if channel.disabled or form.cleaned_data["value"] != channel.email_value:
+                channel.disabled = False
+
                 if not settings.EMAIL_USE_VERIFICATION:
                     # In self-hosted setting, administator can set
                     # EMAIL_USE_VERIFICATION=False to disable email verification
@@ -1548,6 +1552,12 @@ def add_zulip(request, code):
 def telegram_bot(request):
     try:
         doc = json.loads(request.body.decode())
+        if "channel_post" in doc:
+            # Telegram's "channel_post" key uses the same structure as "message".
+            # To keep the JSON schema and the view logic simple, if the payload
+            # contains "channel_post", copy it to "message", and proceed as usual.
+            doc["message"] = doc["channel_post"]
+
         jsonschema.validate(doc, telegram_callback)
     except ValueError:
         return HttpResponseBadRequest()
@@ -1722,7 +1732,7 @@ def whatsapp_form(request, channel=None, code=None):
     return render(request, "integrations/whatsapp_form.html", ctx)
 
 
-@require_setting("SIGNAL_CLI_ENABLED")
+@require_setting("SIGNAL_CLI_SOCKET")
 @login_required
 def signal_form(request, channel=None, code=None):
     is_new = channel is None
@@ -1901,7 +1911,11 @@ def add_msteams(request, code):
 @login_required
 def add_prometheus(request, code):
     project, rw = _get_project_for_user(request, code)
-    ctx = {"page": "channels", "project": project}
+    ctx = {
+        "page": "channels",
+        "project": project,
+        "site_scheme": urlparse(settings.SITE_ROOT).scheme,
+    }
     return render(request, "integrations/add_prometheus.html", ctx)
 
 

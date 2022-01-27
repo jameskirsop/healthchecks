@@ -1,18 +1,23 @@
 import base64
+import json
 import os
+import socket
 import time
+import uuid
 
 from django.conf import settings
 from django.template.loader import render_to_string
 from django.utils import timezone
 from django.utils.html import escape
-import json
 import requests
 from urllib.parse import quote, urlencode
 
 from hc.accounts.models import Profile
-from hc.lib import emails
+from hc.api.schemas import telegram_migration
+from hc.front.templatetags.hc_extras import sortchecks
+from hc.lib import emails, jsonschema
 from hc.lib.string import replace
+
 
 try:
     import apprise
@@ -20,36 +25,35 @@ except ImportError:
     # Enforce
     settings.APPRISE_ENABLED = False
 
-try:
-    import dbus
-except ImportError:
-    # Enforce
-    dbus = None
-    settings.SIGNAL_CLI_ENABLED = False
 
-
-def tmpl(template_name, **ctx):
+def tmpl(template_name, **ctx) -> str:
     template_path = "integrations/%s" % template_name
     # \xa0 is non-breaking space. It causes SMS messages to use UCS2 encoding
     # and cost twice the money.
     return render_to_string(template_path, ctx).strip().replace("\xa0", " ")
 
 
+class TransportError(Exception):
+    def __init__(self, message, permanent=False) -> None:
+        self.message = message
+        self.permanent = permanent
+
+
 class Transport(object):
     def __init__(self, channel):
         self.channel = channel
 
-    def notify(self, check):
+    def notify(self, check, notification=None) -> None:
         """ Send notification about current status of the check.
 
-        This method returns None on success, and error message
-        on error.
+        This method raises TransportError on error, and returns None
+        on success.
 
         """
 
         raise NotImplementedError()
 
-    def is_noop(self, check):
+    def is_noop(self, check) -> bool:
         """ Return True if transport will ignore check's current status.
 
         This method is overridden in Webhook subclass where the user can
@@ -60,22 +64,39 @@ class Transport(object):
 
         return False
 
-    def checks(self):
-        return self.channel.project.check_set.order_by("created")
+    def down_checks(self, check):
+        """ Return a sorted list of other checks in the same project that are down.
+
+        If there are no other hecks in the project, return None instead of empty list.
+        Templates can check for None to decide whether to show or not show the
+        "All other checks are up" note.
+
+        """
+
+        siblings = self.channel.project.check_set.exclude(id=check.id)
+        if not siblings.exists():
+            return None
+
+        down_siblings = list(siblings.filter(status="down"))
+        sortchecks(down_siblings, "name")
+
+        return down_siblings
 
 
 class Email(Transport):
-    def notify(self, check):
+    def notify(self, check, notification=None) -> None:
         if not self.channel.email_verified:
-            return "Email not verified"
+            raise TransportError("Email not verified")
 
         unsub_link = self.channel.get_unsub_link()
 
         headers = {
-            "X-Status-Url": check.status_url,
             "List-Unsubscribe": "<%s>" % unsub_link,
             "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
         }
+
+        if notification:
+            headers["X-Status-Url"] = notification.status_url()
 
         from hc.accounts.models import Profile
 
@@ -96,7 +117,7 @@ class Email(Transport):
 
         emails.alert(self.channel.email_value, ctx, headers)
 
-    def is_noop(self, check):
+    def is_noop(self, check) -> bool:
         if check.status == "down":
             return not self.channel.email_notify_down
         else:
@@ -104,7 +125,7 @@ class Email(Transport):
 
 
 class Shell(Transport):
-    def prepare(self, template, check):
+    def prepare(self, template: str, check) -> str:
         """ Replace placeholders with actual values. """
 
         ctx = {
@@ -120,7 +141,7 @@ class Shell(Transport):
 
         return replace(template, ctx)
 
-    def is_noop(self, check):
+    def is_noop(self, check) -> bool:
         if check.status == "down" and not self.channel.cmd_down:
             return True
 
@@ -129,9 +150,9 @@ class Shell(Transport):
 
         return False
 
-    def notify(self, check):
+    def notify(self, check, notification=None) -> None:
         if not settings.SHELL_ENABLED:
-            return "Shell commands are not enabled"
+            raise TransportError("Shell commands are not enabled")
 
         if check.status == "up":
             cmd = self.channel.cmd_up
@@ -142,74 +163,70 @@ class Shell(Transport):
         code = os.system(cmd)
 
         if code != 0:
-            return "Command returned exit code %d" % code
+            raise TransportError("Command returned exit code %d" % code)
 
 
 class HttpTransport(Transport):
     @classmethod
-    def get_error(cls, response):
-        # Override in subclasses: look for a specific error message in the
-        # response and return it.
-        return None
+    def raise_for_response(cls, response):
+        # Subclasses can override this method to produce a more specific message.
+        raise TransportError(f"Received status code {response.status_code}")
 
     @classmethod
-    def _request(cls, method, url, **kwargs):
-        try:
-            options = dict(kwargs)
-            options["timeout"] = 10
-            if "headers" not in options:
-                options["headers"] = {}
-            if "User-Agent" not in options["headers"]:
-                options["headers"]["User-Agent"] = "healthchecks.io"
+    def _request(cls, method, url, **kwargs) -> None:
+        options = dict(kwargs)
+        options["timeout"] = 10
+        if "headers" not in options:
+            options["headers"] = {}
+        if "User-Agent" not in options["headers"]:
+            options["headers"]["User-Agent"] = "healthchecks.io"
 
+        try:
             r = requests.request(method, url, **options)
             if r.status_code not in (200, 201, 202, 204):
-                m = cls.get_error(r)
-                if m:
-                    return f'Received status code {r.status_code} with a message: "{m}"'
-
-                return f"Received status code {r.status_code}"
+                cls.raise_for_response(r)
 
         except requests.exceptions.Timeout:
             # Well, we tried
-            return "Connection timed out"
+            raise TransportError("Connection timed out")
         except requests.exceptions.ConnectionError:
-            return "Connection failed"
+            raise TransportError("Connection failed")
 
     @classmethod
-    def _request_with_retries(cls, method, url, use_retries=True, **kwargs):
+    def _request_with_retries(cls, method, url, use_retries=True, **kwargs) -> None:
         start = time.time()
-        error = cls._request(method, url, **kwargs)
 
-        # 2nd try
-        if error and use_retries:
-            error = cls._request(method, url, **kwargs)
+        tries_left = 3 if use_retries else 1
+        while True:
+            try:
+                return cls._request(method, url, **kwargs)
+            except TransportError as e:
+                tries_left = 0 if e.permanent else tries_left - 1
 
-        # 3rd try. Only do the 3rd try if we have spent 10s or less in first two
-        # tries. Otherwise we risk overshooting the 20s total time budget.
-        if error and use_retries and time.time() - start < 10:
-            error = cls._request(method, url, **kwargs)
-
-        return error
-
-    @classmethod
-    def get(cls, url, **kwargs):
-        return cls._request_with_retries("get", url, **kwargs)
+                # If we have no tries left *or* have already used more than
+                # 15 seconds of time then abort the retry loop by re-raising
+                # the exception:
+                if tries_left == 0 or time.time() - start > 15:
+                    raise e
 
     @classmethod
-    def post(cls, url, **kwargs):
-        return cls._request_with_retries("post", url, **kwargs)
+    def get(cls, url, **kwargs) -> None:
+        cls._request_with_retries("get", url, **kwargs)
 
     @classmethod
-    def put(cls, url, **kwargs):
-        return cls._request_with_retries("put", url, **kwargs)
+    def post(cls, url, **kwargs) -> None:
+        cls._request_with_retries("post", url, **kwargs)
+
+    @classmethod
+    def put(cls, url, **kwargs) -> None:
+        cls._request_with_retries("put", url, **kwargs)
 
 
 class Webhook(HttpTransport):
-    def prepare(self, template, check, urlencode=False, latin1=False):
+    def prepare(self, template: str, check, urlencode=False, latin1=False) -> str:
         """ Replace variables with actual values. """
 
-        def safe(s):
+        def safe(s: str) -> str:
             return quote(s) if urlencode else s
 
         ctx = {
@@ -230,7 +247,7 @@ class Webhook(HttpTransport):
 
         return result
 
-    def is_noop(self, check):
+    def is_noop(self, check) -> bool:
         if check.status == "down" and not self.channel.url_down:
             return True
 
@@ -239,13 +256,13 @@ class Webhook(HttpTransport):
 
         return False
 
-    def notify(self, check):
+    def notify(self, check, notification=None) -> None:
         if not settings.WEBHOOKS_ENABLED:
-            return "Webhook notifications are not enabled."
+            raise TransportError("Webhook notifications are not enabled.")
 
         spec = self.channel.webhook_spec(check.status)
         if not spec["url"]:
-            return "Empty webhook URL"
+            raise TransportError("Empty webhook URL")
 
         url = self.prepare(spec["url"], check, urlencode=True)
         headers = {}
@@ -258,45 +275,60 @@ class Webhook(HttpTransport):
             body = self.prepare(body, check).encode()
 
         # When sending a test notification, don't retry on failures.
-        use_retries = False if getattr(check, "is_test") else True
+        use_retries = True
+        if notification and notification.owner is None:
+            use_retries = False  # this is a test notification
 
         if spec["method"] == "GET":
-            return self.get(url, use_retries=use_retries, headers=headers)
+            self.get(url, use_retries=use_retries, headers=headers)
         elif spec["method"] == "POST":
-            return self.post(url, use_retries=use_retries, data=body, headers=headers)
+            self.post(url, use_retries=use_retries, data=body, headers=headers)
         elif spec["method"] == "PUT":
-            return self.put(url, use_retries=use_retries, data=body, headers=headers)
+            self.put(url, use_retries=use_retries, data=body, headers=headers)
 
 
 class Slack(HttpTransport):
-    def notify(self, check):
+    @classmethod
+    def raise_for_response(cls, response):
+        message = f"Received status code {response.status_code}"
+        # If Slack returns 404, this endpoint is unlikely to ever work again
+        # https://api.slack.com/messaging/webhooks#handling_errors
+        permanent = response.status_code == 404
+        raise TransportError(message, permanent=permanent)
+
+    def notify(self, check, notification=None) -> None:
         if self.channel.kind == "slack" and not settings.SLACK_ENABLED:
-            return "Slack notifications are not enabled."
+            raise TransportError("Slack notifications are not enabled.")
 
         if self.channel.kind == "mattermost" and not settings.MATTERMOST_ENABLED:
-            return "Mattermost notifications are not enabled."
+            raise TransportError("Mattermost notifications are not enabled.")
 
         text = tmpl("slack_message.json", check=check)
         payload = json.loads(text)
-        return self.post(self.channel.slack_webhook_url, json=payload)
+        self.post(self.channel.slack_webhook_url, json=payload)
 
 
 class HipChat(HttpTransport):
-    def is_noop(self, check):
+    def is_noop(self, check) -> bool:
         return True
 
 
 class Opsgenie(HttpTransport):
     @classmethod
-    def get_error(cls, response):
+    def raise_for_response(cls, response):
+        message = f"Received status code {response.status_code}"
         try:
-            return response.json().get("message")
+            details = response.json().get("message")
+            if isinstance(details, str):
+                message += f' with a message: "{details}"'
         except ValueError:
             pass
 
-    def notify(self, check):
+        raise TransportError(message)
+
+    def notify(self, check, notification=None) -> None:
         if not settings.OPSGENIE_ENABLED:
-            return "Opsgenie notifications are not enabled."
+            raise TransportError("Opsgenie notifications are not enabled.")
 
         headers = {
             "Conent-Type": "application/json",
@@ -318,15 +350,15 @@ class Opsgenie(HttpTransport):
         if check.status == "up":
             url += "/%s/close?identifierType=alias" % check.code
 
-        return self.post(url, json=payload, headers=headers)
+        self.post(url, json=payload, headers=headers)
 
 
 class PagerDuty(HttpTransport):
     URL = "https://events.pagerduty.com/generic/2010-04-15/create_event.json"
 
-    def notify(self, check):
+    def notify(self, check, notification=None) -> None:
         if not settings.PD_ENABLED:
-            return "PagerDuty notifications are not enabled."
+            raise TransportError("PagerDuty notifications are not enabled.")
 
         description = tmpl("pd_description.html", check=check)
         payload = {
@@ -338,13 +370,13 @@ class PagerDuty(HttpTransport):
             "client_url": check.details_url(),
         }
 
-        return self.post(self.URL, json=payload)
+        self.post(self.URL, json=payload)
 
 
 class PagerTree(HttpTransport):
-    def notify(self, check):
+    def notify(self, check, notification=None) -> None:
         if not settings.PAGERTREE_ENABLED:
-            return "PagerTree notifications are not enabled."
+            raise TransportError("PagerTree notifications are not enabled.")
 
         url = self.channel.value
         headers = {"Conent-Type": "application/json"}
@@ -358,16 +390,16 @@ class PagerTree(HttpTransport):
             "tags": ",".join(check.tags_list()),
         }
 
-        return self.post(url, json=payload, headers=headers)
+        self.post(url, json=payload, headers=headers)
 
 
 class PagerTeam(HttpTransport):
-    def is_noop(self, check):
+    def is_noop(self, check) -> bool:
         return True
 
 
 class Pushbullet(HttpTransport):
-    def notify(self, check):
+    def notify(self, check, notification=None) -> None:
         text = tmpl("pushbullet_message.html", check=check)
         url = "https://api.pushbullet.com/v2/pushes"
         headers = {
@@ -375,31 +407,38 @@ class Pushbullet(HttpTransport):
             "Conent-Type": "application/json",
         }
         payload = {"type": "note", "title": settings.SITE_NAME, "body": text}
-
-        return self.post(url, json=payload, headers=headers)
+        self.post(url, json=payload, headers=headers)
 
 
 class Pushover(HttpTransport):
     URL = "https://api.pushover.net/1/messages.json"
+    CANCEL_TMPL = "https://api.pushover.net/1/receipts/cancel_by_tag/%s.json"
 
-    def notify(self, check):
+    def notify(self, check, notification=None) -> None:
         pieces = self.channel.value.split("|")
-        user_key, prio = pieces[0], pieces[1]
+        user_key, down_prio = pieces[0], pieces[1]
+
         # The third element, if present, is the priority for "up" events
-        if len(pieces) == 3 and check.status == "up":
-            prio = pieces[2]
+        up_prio = down_prio
+        if len(pieces) == 3:
+            up_prio = pieces[2]
 
         from hc.api.models import TokenBucket
 
         if not TokenBucket.authorize_pushover(user_key):
-            return "Rate limit exceeded"
+            raise TransportError("Rate limit exceeded")
 
-        others = self.checks().filter(status="down").exclude(code=check.code)
-        # list() executes the query, to avoid DB access while
-        # rendering a template
-        ctx = {"check": check, "down_checks": list(others)}
+        # If down events have the emergency priority,
+        # send a cancel call first
+        if check.status == "up" and down_prio == "2":
+            url = self.CANCEL_TMPL % check.unique_key
+            cancel_payload = {"token": settings.PUSHOVER_API_TOKEN}
+            self.post(url, data=cancel_payload)
+
+        ctx = {"check": check, "down_checks": self.down_checks(check)}
         text = tmpl("pushover_message.html", **ctx)
         title = tmpl("pushover_title.html", **ctx)
+        prio = up_prio if check.status == "up" else down_prio
 
         payload = {
             "token": settings.PUSHOVER_API_TOKEN,
@@ -408,6 +447,7 @@ class Pushover(HttpTransport):
             "title": title,
             "html": 1,
             "priority": int(prio),
+            "tags": check.unique_key,
         }
 
         # Emergency notification
@@ -415,13 +455,13 @@ class Pushover(HttpTransport):
             payload["retry"] = settings.PUSHOVER_EMERGENCY_RETRY_DELAY
             payload["expire"] = settings.PUSHOVER_EMERGENCY_EXPIRATION
 
-        return self.post(self.URL, data=payload)
+        self.post(self.URL, data=payload)
 
 
 class VictorOps(HttpTransport):
-    def notify(self, check):
+    def notify(self, check, notification=None) -> None:
         if not settings.VICTOROPS_ENABLED:
-            return "Splunk On-Call notifications are not enabled."
+            raise TransportError("Splunk On-Call notifications are not enabled.")
 
         description = tmpl("victorops_description.html", check=check)
         mtype = "CRITICAL" if check.status == "down" else "RECOVERY"
@@ -433,7 +473,7 @@ class VictorOps(HttpTransport):
             "monitoring_tool": settings.SITE_NAME,
         }
 
-        return self.post(self.channel.value, json=payload)
+        self.post(self.channel.value, json=payload)
 
 
 class Matrix(HttpTransport):
@@ -445,7 +485,7 @@ class Matrix(HttpTransport):
         url += urlencode({"access_token": settings.MATRIX_ACCESS_TOKEN})
         return url
 
-    def notify(self, check):
+    def notify(self, check, notification=None) -> None:
         plain = tmpl("matrix_description.html", check=check)
         formatted = tmpl("matrix_description_formatted.html", check=check)
         payload = {
@@ -455,59 +495,90 @@ class Matrix(HttpTransport):
             "formatted_body": formatted,
         }
 
-        return self.post(self.get_url(), json=payload)
+        self.post(self.get_url(), json=payload)
 
 
 class Discord(HttpTransport):
-    def notify(self, check):
+    def notify(self, check, notification=None) -> None:
         text = tmpl("slack_message.json", check=check)
         payload = json.loads(text)
         url = self.channel.discord_webhook_url + "/slack"
-        return self.post(url, json=payload)
+        self.post(url, json=payload)
+
+
+class MigrationRequiredError(TransportError):
+    def __init__(self, message, new_chat_id: int):
+        super().__init__(message, permanent=True)
+        self.new_chat_id = new_chat_id
 
 
 class Telegram(HttpTransport):
     SM = "https://api.telegram.org/bot%s/sendMessage" % settings.TELEGRAM_TOKEN
 
     @classmethod
-    def get_error(cls, response):
+    def raise_for_response(cls, response):
+        message = f"Received status code {response.status_code}"
         try:
-            return response.json().get("description")
+            doc = response.json()
         except ValueError:
+            raise TransportError(message)
+
+        # If the error payload contains the migrate_to_chat_id field,
+        # raise MigrationRequiredError, with the new chat_id included
+        try:
+            jsonschema.validate(doc, telegram_migration)
+            description = doc["description"]
+            chat_id = doc["parameters"]["migrate_to_chat_id"]
+            raise MigrationRequiredError(description, chat_id)
+        except jsonschema.ValidationError:
             pass
+
+        permanent = False
+        description = doc.get("description")
+        if isinstance(description, str):
+            message += f' with a message: "{description}"'
+            if description == "Forbidden: the group chat was deleted":
+                permanent = True
+
+        raise TransportError(message, permanent=permanent)
 
     @classmethod
     def send(cls, chat_id, text):
         # Telegram.send is a separate method because it is also used in
         # hc.front.views.telegram_bot to send invite links.
-        return cls.post(
-            cls.SM, json={"chat_id": chat_id, "text": text, "parse_mode": "html"}
-        )
+        cls.post(cls.SM, json={"chat_id": chat_id, "text": text, "parse_mode": "html"})
 
-    def notify(self, check):
+    def notify(self, check, notification=None) -> None:
         from hc.api.models import TokenBucket
 
         if not TokenBucket.authorize_telegram(self.channel.telegram_id):
-            return "Rate limit exceeded"
+            raise TransportError("Rate limit exceeded")
 
-        text = tmpl("telegram_message.html", check=check)
-        return self.send(self.channel.telegram_id, text)
+        ctx = {"check": check, "down_checks": self.down_checks(check)}
+        text = tmpl("telegram_message.html", **ctx)
+
+        try:
+            self.send(self.channel.telegram_id, text)
+        except MigrationRequiredError as e:
+            # Save the new chat_id, then try sending again:
+            self.channel.update_telegram_id(e.new_chat_id)
+            self.send(self.channel.telegram_id, text)
 
 
 class Sms(HttpTransport):
     URL = "https://api.twilio.com/2010-04-01/Accounts/%s/Messages.json"
 
-    def is_noop(self, check):
+    def is_noop(self, check) -> bool:
         if check.status == "down":
             return not self.channel.sms_notify_down
         else:
             return not self.channel.sms_notify_up
 
-    def notify(self, check):
+    def notify(self, check, notification=None) -> None:
         profile = Profile.objects.for_user(self.channel.project.owner)
         if not profile.authorize_sms():
             profile.send_sms_limit_notice("SMS")
-            return "Monthly SMS limit exceeded"
+            raise TransportError("Monthly SMS limit exceeded")
 
         url = self.URL % settings.TWILIO_ACCOUNT
         auth = (settings.TWILIO_ACCOUNT, settings.TWILIO_AUTH)
@@ -517,23 +588,25 @@ class Sms(HttpTransport):
             "From": settings.TWILIO_FROM,
             "To": self.channel.phone_number,
             "Body": text,
-            "StatusCallback": check.status_url,
         }
 
-        return self.post(url, data=data, auth=auth)
+        if notification:
+            data["StatusCallback"] = notification.status_url()
+
+        self.post(url, data=data, auth=auth)
 
 
 class Call(HttpTransport):
     URL = "https://api.twilio.com/2010-04-01/Accounts/%s/Calls.json"
 
-    def is_noop(self, check):
+    def is_noop(self, check) -> bool:
         return check.status != "down"
 
-    def notify(self, check):
+    def notify(self, check, notification=None) -> None:
         profile = Profile.objects.for_user(self.channel.project.owner)
         if not profile.authorize_call():
             profile.send_call_limit_notice()
-            return "Monthly phone call limit exceeded"
+            raise TransportError("Monthly phone call limit exceeded")
 
         url = self.URL % settings.TWILIO_ACCOUNT
         auth = (settings.TWILIO_ACCOUNT, settings.TWILIO_AUTH)
@@ -543,26 +616,28 @@ class Call(HttpTransport):
             "From": settings.TWILIO_FROM,
             "To": self.channel.phone_number,
             "Twiml": twiml,
-            "StatusCallback": check.status_url,
         }
 
-        return self.post(url, data=data, auth=auth)
+        if notification:
+            data["StatusCallback"] = notification.status_url()
+
+        self.post(url, data=data, auth=auth)
 
 
 class WhatsApp(HttpTransport):
     URL = "https://api.twilio.com/2010-04-01/Accounts/%s/Messages.json"
 
-    def is_noop(self, check):
+    def is_noop(self, check) -> bool:
         if check.status == "down":
             return not self.channel.whatsapp_notify_down
         else:
             return not self.channel.whatsapp_notify_up
 
-    def notify(self, check):
+    def notify(self, check, notification=None) -> None:
         profile = Profile.objects.for_user(self.channel.project.owner)
         if not profile.authorize_sms():
             profile.send_sms_limit_notice("WhatsApp")
-            return "Monthly message limit exceeded"
+            raise TransportError("Monthly message limit exceeded")
 
         url = self.URL % settings.TWILIO_ACCOUNT
         auth = (settings.TWILIO_ACCOUNT, settings.TWILIO_AUTH)
@@ -572,19 +647,21 @@ class WhatsApp(HttpTransport):
             "From": "whatsapp:%s" % settings.TWILIO_FROM,
             "To": "whatsapp:%s" % self.channel.phone_number,
             "Body": text,
-            "StatusCallback": check.status_url,
         }
 
-        return self.post(url, data=data, auth=auth)
+        if notification:
+            data["StatusCallback"] = notification.status_url()
+
+        self.post(url, data=data, auth=auth)
 
 
 class Trello(HttpTransport):
     URL = "https://api.trello.com/1/cards"
 
-    def is_noop(self, check):
+    def is_noop(self, check) -> bool:
         return check.status != "down"
 
-    def notify(self, check):
+    def notify(self, check, notification=None) -> None:
         params = {
             "idList": self.channel.trello_list_id,
             "name": tmpl("trello_name.html", check=check),
@@ -593,15 +670,15 @@ class Trello(HttpTransport):
             "token": self.channel.trello_token,
         }
 
-        return self.post(self.URL, params=params)
+        self.post(self.URL, params=params)
 
 
 class Apprise(HttpTransport):
-    def notify(self, check):
+    def notify(self, check, notification=None) -> None:
 
         if not settings.APPRISE_ENABLED:
             # Not supported and/or enabled
-            return "Apprise is disabled and/or not installed"
+            raise TransportError("Apprise is disabled and/or not installed")
 
         a = apprise.Apprise()
         title = tmpl("apprise_title.html", check=check)
@@ -615,11 +692,8 @@ class Apprise(HttpTransport):
             else apprise.NotifyType.FAILURE
         )
 
-        return (
-            "Failed"
-            if not a.notify(body=body, title=title, notify_type=notify_type)
-            else None
-        )
+        if not a.notify(body=body, title=title, notify_type=notify_type):
+            raise TransportError("Failed")
 
 
 class MsTeams(HttpTransport):
@@ -631,9 +705,9 @@ class MsTeams(HttpTransport):
             s = s.replace(c, "\\" + c)
         return s
 
-    def notify(self, check):
+    def notify(self, check, notification=None) -> None:
         if not settings.MSTEAMS_ENABLED:
-            return "MS Teams notifications are not enabled."
+            raise TransportError("MS Teams notifications are not enabled.")
 
         text = tmpl("msteams_message.json", check=check)
         payload = json.loads(text)
@@ -655,20 +729,25 @@ class MsTeams(HttpTransport):
         # so we run escape() and then additionally escape Markdown:
         payload["sections"][0]["text"] = self.escape_md(check.desc)
 
-        return self.post(self.channel.value, json=payload)
+        self.post(self.channel.value, json=payload)
 
 
 class Zulip(HttpTransport):
     @classmethod
-    def get_error(cls, response):
+    def raise_for_response(cls, response):
+        message = f"Received status code {response.status_code}"
         try:
-            return response.json().get("msg")
+            details = response.json().get("msg")
+            if isinstance(details, str):
+                message += f' with a message: "{details}"'
         except ValueError:
             pass
 
-    def notify(self, check):
+        raise TransportError(message)
+
+    def notify(self, check, notification=None) -> None:
         if not settings.ZULIP_ENABLED:
-            return "Zulip notifications are not enabled."
+            raise TransportError("Zulip notifications are not enabled.")
 
         url = self.channel.zulip_site + "/api/v1/messages"
         auth = (self.channel.zulip_bot_email, self.channel.zulip_api_key)
@@ -679,13 +758,13 @@ class Zulip(HttpTransport):
             "content": tmpl("zulip_content.html", check=check),
         }
 
-        return self.post(url, data=data, auth=auth)
+        self.post(url, data=data, auth=auth)
 
 
 class Spike(HttpTransport):
-    def notify(self, check):
+    def notify(self, check, notification=None) -> None:
         if not settings.SPIKE_ENABLED:
-            return "Spike notifications are not enabled."
+            raise TransportError("Spike notifications are not enabled.")
 
         url = self.channel.value
         headers = {"Conent-Type": "application/json"}
@@ -696,43 +775,99 @@ class Spike(HttpTransport):
             "status": check.status,
         }
 
-        return self.post(url, json=payload, headers=headers)
+        self.post(url, json=payload, headers=headers)
 
 
 class LineNotify(HttpTransport):
     URL = "https://notify-api.line.me/api/notify"
 
-    def notify(self, check):
+    def notify(self, check, notification=None) -> None:
         headers = {
             "Content-Type": "application/x-www-form-urlencoded",
             "Authorization": "Bearer %s" % self.channel.linenotify_token,
         }
         payload = {"message": tmpl("linenotify_message.html", check=check)}
-        return self.post(self.URL, headers=headers, params=payload)
+        self.post(self.URL, headers=headers, params=payload)
 
 
 class Signal(Transport):
-    def is_noop(self, check):
+    def is_noop(self, check) -> bool:
         if check.status == "down":
             return not self.channel.signal_notify_down
         else:
             return not self.channel.signal_notify_up
 
-    def get_service(self):
-        bus = dbus.SystemBus()
-        signal_object = bus.get_object("org.asamk.Signal", "/org/asamk/Signal")
-        return dbus.Interface(signal_object, "org.asamk.Signal")
+    def send(self, recipient, message):
+        payload = {
+            "jsonrpc": "2.0",
+            "method": "send",
+            "params": {"recipient": [recipient], "message": message},
+            "id": str(uuid.uuid4()),
+        }
 
-    def notify(self, check):
-        if not settings.SIGNAL_CLI_ENABLED:
-            return "Signal notifications are not enabled"
+        payload_bytes = (json.dumps(payload) + "\n").encode()
+        for reply_bytes in self._read_replies(payload_bytes):
+            try:
+                reply = json.loads(reply_bytes.decode())
+            except ValueError:
+                raise TransportError("signal-cli call failed (unexpected response)")
+
+            if reply.get("id") == payload["id"]:
+                if "error" not in reply:
+                    # success!
+                    break
+
+                message = reply["error"].get("message", "")
+                if "UnregisteredUserException" in message:
+                    raise TransportError("Recipient not found")
+
+                code = reply["error"].get("code")
+                raise TransportError("signal-cli call failed (%s)" % code)
+
+    def _read_replies(self, payload_bytes):
+        """Send a request to signal-cli over UNIX socket. Read and yield replies.
+
+        This method:
+        * opens UNIX socket
+        * sends the request data (JSON RPC data encoded as bytes)
+        * reads newline-terminated responses and yields them
+
+        Individual sendall and recv operations have a timeout of 15 seconds.
+        This method also keeps track of total time spent in the method, and raises
+        an exception when the total time exceeds 15 seconds.
+
+        """
+
+        start = time.time()
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(15)
+            try:
+                s.connect(settings.SIGNAL_CLI_SOCKET)
+                s.sendall(payload_bytes)
+                s.shutdown(socket.SHUT_WR)  # we are done sending
+
+                buffer = []
+                while True:
+                    ch = s.recv(1)
+                    buffer.append(ch)
+                    if ch in (b"\n", b""):
+                        yield b"".join(buffer)
+                        buffer = []
+
+                    if time.time() - start > 15:
+                        raise TransportError("signal-cli call timed out")
+
+            except OSError as e:
+                raise TransportError("signal-cli call failed (%s)" % e)
+
+    def notify(self, check, notification=None) -> None:
+        if not settings.SIGNAL_CLI_SOCKET:
+            raise TransportError("Signal notifications are not enabled")
 
         from hc.api.models import TokenBucket
 
         if not TokenBucket.authorize_signal(self.channel.phone_number):
-            return "Rate limit exceeded"
-
-        text = tmpl("signal_message.html", check=check, site_name=settings.SITE_NAME)
+            raise TransportError("Rate limit exceeded")
 
         try:
             dbus.SystemBus().call_blocking(

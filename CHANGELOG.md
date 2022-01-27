@@ -1,6 +1,33 @@
 # Changelog
 All notable changes to this project will be documented in this file.
 
+## v1.26.0 - Unreleased
+
+### Improvements
+- Update Telegram integration to treat "group chat was deleted" as permanent error
+- Update email bounce handler to mark email channels as disabled (#446)
+- Update Signal integration to use JSON RPC over UNIX socket
+- Update the "Add TOTP" form to display plaintext TOTP secret (#602)
+
+## v1.25.0 - 2022-01-07
+
+### Improvements
+- Implement Pushover emergency alert cancellation when check goes up
+- Add "The following checks are also down" section in Telegram notifications
+- Add "The following checks are also down" section in Signal notifications
+- Upgrade to django-compressor 3.0
+- Add support for Telegram channels (#592)
+- Implement Telegram group to supergroup migration (#132)
+- Update the Slack integration to not retry when Slack returns 404
+- Refactor transport classes to raise exceptions on delivery problems
+- Add Channel.disabled field, for disabling integrations on permanent errors
+- Upgrade to Django 4
+- Bump the min. Python version from 3.6 to 3.8 (as required by Django 4)
+
+### Bug Fixes
+- Fix report templates to not show the "started" status (show UP or DOWN instead)
+- Update Dockerfile to avoid running "pip wheel" more than once (#594)
+
 ## v1.24.1 - 2021-11-10
 
 ### Bug Fixes

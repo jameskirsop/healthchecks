@@ -172,7 +172,7 @@ class ChannelsAdmin(admin.ModelAdmin):
     class Media:
         css = {"all": ("css/admin/channels.css",)}
 
-    search_fields = ["value", "project__owner__email"]
+    search_fields = ["value", "project__owner__email", "name"]
     list_display = ("id", "transport", "name", "project_", "value", "ok")
     list_filter = ("kind",)
     raw_id_fields = ("project", "checks")
@@ -206,8 +206,8 @@ class ChannelsAdmin(admin.ModelAdmin):
 
 @admin.register(Notification)
 class NotificationsAdmin(admin.ModelAdmin):
-    search_fields = ["owner__name", "owner__code", "channel__value", "error"]
-    readonly_fields = ("owner",)
+    search_fields = ["owner__name", "owner__code", "channel__value", "error", "code"]
+    readonly_fields = ("owner", "code")
     list_select_related = ("owner", "channel")
     list_display = (
         "id",
