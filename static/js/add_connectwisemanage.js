@@ -2,10 +2,11 @@ boardSelect = document.getElementById('manage-board');
 companySelect = document.getElementById('manage-ticket_company');
 
 document.getElementById('connectwisemanage_getDetailsButton').addEventListener('click',(e) => {
-    const hasAppropriateKeyLength = (el) => el.value.length > 15; 
-    console.log([document.getElementById('manage-private_key'),document.getElementById('manage-public_key')].every(hasAppropriateKeyLength));
+    const hasAppropriateKeyLength = (el) => el.value.length > 15;
+    if(!connectwisemanage_errornotification.classList.contains('hidden')){
+        document.getElementById('connectwisemanage_errornotification').classList.toggle('hidden');
+    } 
     if ([document.getElementById('manage-private_key'),document.getElementById('manage-public_key')].every(hasAppropriateKeyLength)){
-        console.log('hello');
         document.getElementById('connectwisemanage_loadingnotification').classList.toggle('hidden')
         let boardsRequest = new Request(`boards`);
         var integrationFormData = new FormData(document.getElementById('connectwisemanage-integration'));
@@ -35,11 +36,12 @@ document.getElementById('connectwisemanage_getDetailsButton').addEventListener('
             }
         }).catch(e => {
             console.log(e);
+            document.getElementById('connectwisemanage_errornotification').classList.toggle('hidden');
         }).finally(e => {
             document.getElementById('connectwisemanage_loadingnotification').classList.toggle('hidden');
         });
     } else {
-
+        document.getElementById('connectwisemanage_errornotification').classList.toggle('hidden');
     }
 });
 

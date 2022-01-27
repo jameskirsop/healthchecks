@@ -24,15 +24,10 @@
   -moz-osx-font-smoothing: grayscale;
 }
 
-.ic-cwm:before {
+.ic-connectwisemanage:after {
   content: "\e925";
   color: #006ccf;
 }
-/* 
-.ic-connectwisemanage:before {
-  content: "\e925";
-  color: #006ccf;
-} */
 
 .ic-call:before {
   content: "\e91a";
