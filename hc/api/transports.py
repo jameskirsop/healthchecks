@@ -908,7 +908,7 @@ class ConnectWiseManage(HttpTransport):
         
         return blob[0]['id']
 
-    def notify(self,check):
+    def notify(self,check, notification=None):
         if not settings.CONNECTWISEMANAGE_ENABLED:
             return "ConnectWise Manage ticketing is not enabled"
 

@@ -372,6 +372,12 @@ To enable PagerDuty [Simple Install Flow](https://developer.pagerduty.com/docs/a
 * Copy the displayed app_id value (PXXXXX) and put it in the `PD_APP_ID` environment
   variable
 
+### ConnectWise Manage
+To enable the Manage integration you will need:
+
+* A ConnectWise (Partner) Developer Client ID which can be obtained from the [developer portal](https://developer.connectwise.com)
+* To add your Client ID as the `CONNECTWISEMANAGE_CLIENTID` environment variable
+
 ## Running in Production
 
 Here is a non-exhaustive list of pointers and things to check before launching a Healthchecks instance
